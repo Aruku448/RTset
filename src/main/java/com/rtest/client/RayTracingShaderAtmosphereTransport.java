@@ -270,11 +270,16 @@ final class RayTracingShaderAtmosphereTransport {
                 float solarPhaseCoordinate = physicalAtmPhaseCoord(nu);
                 float lunarPhaseCoordinate = lunarValid ? physicalAtmPhaseCoord(lunarNu) : 0.0;
                 vec4 lunarPhase[5];
-                PhysicalAtmPhaseStencil lunarStencil = physicalAtmPhaseStencil(clamp(lunarNu, -1.0, 1.0));
-                lunarPhase[0] = vec4(3.0 * (1.0 + lunarNu * lunarNu) / (16.0 * PATM_PI));
-                for (uint k = 0u; k < 4u; k++) lunarPhase[k + 1u] = physicalAtmTabulatedPhase(lunarStencil, k);
+                // Lunar terms are consumed only under the same condition in the step loop.
+                // Avoid phase-table interpolation for disabled/new/invalid moon sources.
+                if (lunarValid) {
+                    PhysicalAtmPhaseStencil lunarStencil = physicalAtmPhaseStencil(clamp(lunarNu, -1.0, 1.0));
+                    lunarPhase[0] = vec4(3.0 * (1.0 + lunarNu * lunarNu) / (16.0 * PATM_PI));
+                    for (uint k = 0u; k < 4u; k++) lunarPhase[k + 1u] = physicalAtmTabulatedPhase(lunarStencil, k);
+                }
                 vec4 spectralTransmittance = vec4(1.0);
                 PhysicalAtmIndirectHeight previousHeight = PhysicalAtmIndirectHeight(0u, 1u, 0.0);
+                uvec2 previousMediumBracket = uvec2(0u, 1u);
                 float previous = 0.0;
                 for (uint i = 1u; i <= count; i++) {
                     float edge = length * float(i) / float(count);
@@ -313,10 +318,12 @@ final class RayTracingShaderAtmosphereTransport {
                         // End medium/table/interpolation state before either visibility query.
                         PhysicalAtmIndirectHeight indirectHeight = physicalAtmCoherentIndirectHeight(hp, previousHeight);
                         previousHeight = indirectHeight;
-                        PhysicalAtmMedium c = physicalAtmMedium(hp);
-                        vec4 direct = vec4(0.0);
-                        for (uint k = 0u; k < 5u; k++) {
-                            direct += c.scattering[k] * solarPhase[k];
+                        PhysicalAtmMedium c = physicalAtmCoherentMedium(hp, previousMediumBracket);
+                        vec4 direct = c.scattering[0] * solarPhase[0];
+                        if (hp < 35.0) {
+                            for (uint k = 1u; k < 5u; k++) {
+                                direct += c.scattering[k] * solarPhase[k];
+                            }
                         }
                         direct *= physicalAtmSunT(hp, sampleSunMu);
                         direct *= PATM_SOLAR;
@@ -369,6 +376,7 @@ final class RayTracingShaderAtmosphereTransport {
                             1
                         );
                         rgbShadow = mix(vec3(1.0), shadowTransmittance, shadowStrength);
+                        rgbShadow *= mix(1.0, physicalCloudShadow(samplePoint, sun, origin), 0.85);
                     }
                     vec3 solarResidual = directStep * (rgbShadow - vec3(1.0)) * shadowWeight;
                     inscatter += (directStep * rgbShadow * shadowWeight + multipleStep)

@@ -24,13 +24,14 @@ public abstract class RenderPassMixin {
 
     @ModifyVariable(method = "setPipeline", at = @At("HEAD"), argsOnly = true)
     private RenderPipeline rtest$adaptHdrPipeline(RenderPipeline pipeline) {
-        if (!HdrSupport.isActive() || !this.rtest$hasHdrAttachment()) {
+        if (!HdrSupport.isActive() || pipeline == null) {
             return pipeline;
         }
 
         ColorTargetState[] states = pipeline.getColorTargetStates();
-        RenderPipeline.Builder builder = null;
-        for (int index = 0; index < states.length && index < this.colorAttachments.size(); index++) {
+        int count = Math.min(states.length, Math.min(this.colorAttachments.size(), Integer.SIZE));
+        int hdrMask = 0;
+        for (int index = 0; index < count; index++) {
             ColorTargetState state = states[index];
             RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment = this.colorAttachments.get(index);
             if (state == null || attachment == null || attachment.textureView() == null) {
@@ -38,24 +39,9 @@ public abstract class RenderPassMixin {
             }
             if (attachment.textureView().texture().getFormat() == GpuFormat.RGBA16_FLOAT
                     && state.format() == GpuFormat.RGBA8_UNORM) {
-                if (builder == null) {
-                    builder = pipeline.toBuilder();
-                }
-                builder.withColorTargetState(index, new ColorTargetState(
-                        state.blendFunction(), GpuFormat.RGBA16_FLOAT, state.writeMask()));
+                hdrMask |= (1 << index);
             }
         }
-        return builder == null ? pipeline : builder.build();
-    }
-
-    private boolean rtest$hasHdrAttachment() {
-        for (RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment : this.colorAttachments) {
-            if (attachment != null
-                    && attachment.textureView() != null
-                    && attachment.textureView().texture().getFormat() == GpuFormat.RGBA16_FLOAT) {
-                return true;
-            }
-        }
-        return false;
+        return hdrMask == 0 ? pipeline : HdrSupport.adaptPipeline(pipeline, hdrMask);
     }
 }

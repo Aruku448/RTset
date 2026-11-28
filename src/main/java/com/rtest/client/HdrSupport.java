@@ -1,6 +1,10 @@
 package com.rtest.client;
 
+import com.mojang.blaze3d.GpuFormat;
+import com.mojang.blaze3d.pipeline.ColorTargetState;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import java.nio.IntBuffer;
+import java.util.concurrent.ConcurrentHashMap;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.EXTSwapchainColorspace;
 import org.lwjgl.vulkan.VK10;
@@ -40,6 +44,8 @@ public final class HdrSupport {
     public static final int FORMAT = VK10.VK_FORMAT_R16G16B16A16_SFLOAT;
 
     private static final Logger LOGGER = LogUtils.getLogger();
+    private static final ConcurrentHashMap<HdrPipelineKey, RenderPipeline> HDR_PIPELINE_CACHE =
+        new ConcurrentHashMap<>();
     private static volatile OutputMode mode = OutputMode.SDR;
     private static volatile long modeGeneration;
     private static volatile boolean availabilityLogged;
@@ -84,6 +90,29 @@ public final class HdrSupport {
 
     public static boolean isActive() {
         return mode != OutputMode.SDR;
+    }
+
+    /**
+     * Returns a cached {@link RenderPipeline} with {@code RGBA8_UNORM} color targets replaced by
+     * {@code RGBA16_FLOAT} for the attachment indices marked in {@code hdrMask}. Caching preserves
+     * object identity so {@code VulkanDevice.pipelineCache} does not recompile pipelines every frame.
+     */
+    public static RenderPipeline adaptPipeline(RenderPipeline source, int hdrMask) {
+        return HDR_PIPELINE_CACHE.computeIfAbsent(new HdrPipelineKey(source, hdrMask), key -> {
+            ColorTargetState[] states = key.source().getColorTargetStates();
+            RenderPipeline.Builder builder = key.source().toBuilder();
+            for (int index = 0; index < states.length && index < Integer.SIZE; index++) {
+                if ((key.hdrMask() & (1 << index)) != 0) {
+                    ColorTargetState state = states[index];
+                    builder.withColorTargetState(index, new ColorTargetState(
+                        state.blendFunction(), GpuFormat.RGBA16_FLOAT, state.writeMask()));
+                }
+            }
+            return builder.build();
+        });
+    }
+
+    private record HdrPipelineKey(RenderPipeline source, int hdrMask) {
     }
 
     public static OutputMode outputMode() {

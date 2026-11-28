@@ -30,3 +30,9 @@ hs_err_pid*
 # Python script caches
 __pycache__/
 *.py[cod]
+
+# Rust native scene build output
+native/scene/target/
+
+# Upstream release archives
+FSR-*-linux-main.zip

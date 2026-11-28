@@ -1,12 +1,12 @@
 package com.rtest.client;
 
-import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
 import java.util.Arrays;
 import java.util.function.BiConsumer;
 
-/** Writes maximal consecutive runs of changed triangle rows; no approximate/hash equality. */
+/** Writes maximal consecutive runs of changed triangle rows as compact 32-byte GPU records. */
 final class DynamicMaterialDelta {
-    static long write(FloatBuffer target, int baseTriangle, float[] previous, float[] current,
+    static long write(IntBuffer target, int baseTriangle, float[] previous, float[] current,
                       boolean force, BiConsumer<Long, Long> dirtyRange) {
         return write(target, baseTriangle, previous, current, force, dirtyRange, null);
     }
@@ -14,7 +14,7 @@ final class DynamicMaterialDelta {
     record Upload(long bytes, float[] snapshot) { }
 
     /** Retain an owned snapshot, updating only the rows already copied to the mapped target. */
-    static Upload writeAndRemember(FloatBuffer target, int baseTriangle, float[] previous,
+    static Upload writeAndRemember(IntBuffer target, int baseTriangle, float[] previous,
                                    float[] current, boolean force, BiConsumer<Long, Long> dirtyRange) {
         float[] snapshot = previous != null && previous.length == current.length
             ? previous : new float[current.length];
@@ -22,13 +22,15 @@ final class DynamicMaterialDelta {
         return new Upload(bytes, snapshot);
     }
 
-    private static long write(FloatBuffer target, int baseTriangle, float[] previous, float[] current,
+    private static long write(IntBuffer target, int baseTriangle, float[] previous, float[] current,
                               boolean force, BiConsumer<Long, Long> dirtyRange, float[] snapshot) {
         int stride = RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TRIANGLE;
+        int gpuStride = MaterialPalette.GPU_INTS_PER_TRIANGLE;
         if (baseTriangle < 0 || current.length % stride != 0)
             throw new IllegalArgumentException("Invalid material triangle layout");
-        int base = Math.multiplyExact(baseTriangle, stride);
-        if (base > target.limit() || current.length > target.limit() - base)
+        int base = Math.multiplyExact(baseTriangle, gpuStride);
+        int gpuTotal = Math.multiplyExact(current.length / stride, gpuStride);
+        if (base > target.limit() || gpuTotal > target.limit() - base)
             throw new IllegalArgumentException("Material write exceeds buffer");
         boolean full = force || previous == null || previous.length != current.length;
         long written = 0;
@@ -47,12 +49,17 @@ final class DynamicMaterialDelta {
                     current, end, end + stride)) end += stride;
             }
             int count = end - start;
-            long byteOffset = (long)(base + start) * Float.BYTES;
-            long byteCount = (long)count * Float.BYTES;
+            int triStart = start / stride;
+            int triCount = count / stride;
+            int gpuCount = Math.multiplyExact(triCount, gpuStride);
+            int[] packed = new int[gpuCount];
+            MaterialPalette.global().packTriangles(current, start, triCount, packed, 0);
+            long byteOffset = (long)(base + triStart * gpuStride) * Integer.BYTES;
+            long byteCount = (long)gpuCount * Integer.BYTES;
             // Register coverage before writing so exceptional exits still flush it.
             dirtyRange.accept(byteOffset, byteCount);
-            target.position(base + start);
-            target.put(current, start, count);
+            target.position(base + triStart * gpuStride);
+            target.put(packed);
             if (snapshot != null) System.arraycopy(current, start, snapshot, start, count);
             written += byteCount;
             cursor = end;

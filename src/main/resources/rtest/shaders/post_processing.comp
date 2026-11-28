@@ -31,9 +31,17 @@ p;
 layout(push_constant) uniform Work { uint phase, level, levels, reserved; }
 work;
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+const vec3 REC2020_LUMA = vec3(0.2627, 0.6780, 0.0593);
 vec3 finiteColor(vec3 x) {
   return any(isnan(x)) || any(isinf(x)) ? vec3(0)
                                         : clamp(x, vec3(0), vec3(60000));
+}
+vec3 finiteSignedColor(vec3 x) {
+  return any(isnan(x)) || any(isinf(x)) ? vec3(0)
+                                        : clamp(x, vec3(-60000), vec3(60000));
+}
+vec3 finiteDisplayColor(vec3 x) {
+  return p.dimensions.z == 1u ? finiteSignedColor(x) : finiteColor(x);
 }
 vec3 bt709(vec3 x) {
   return mat3(1.660491, -0.1245505, -0.0181508, -0.5876411, 1.1328999,
@@ -121,6 +129,44 @@ vec3 agx(vec3 x) {
     v = mix(vec3(dot(v, LUMA)), v, sat);
   }
   return pow(max(outset * v, vec3(0)), vec3(2.2));
+}
+vec3 decodeSrgb(vec3 c);
+float agxHdrComponent(float value) {
+  const float inputPivot = 0.33333333;
+  const float outputPivot = 0.61000000;
+  const float pivotSlope = 4.13100000;
+  const float toePower = 2.10000000;
+  const float shoulderPower = 2.10000000;
+  const float toeCoeff = 45.48432660;
+  const float shoulderCoeff = 19.24247310;
+  bool toe = value <= inputPivot;
+  float power = toe ? toePower : shoulderPower;
+  float coeff = toe ? toeCoeff : shoulderCoeff;
+  float dist = value - inputPivot;
+  return outputPivot +
+         pivotSlope * dist * pow(1.0 + coeff * pow(abs(dist), power), -1.0 / power);
+}
+vec3 agxHdrRec2020(vec3 x) {
+  // User-tuned Log-Sigmoid Rec.2020 AgX curve: 3.00x peak (1.612 encoded),
+  // -7.0 EV shadow, +14.0 EV highlight, 0.610 pivot, 4.131 slope, 2.10 powers.
+  const float insetMix = 0.160;
+  const float minLog2 = -9.47393119;
+  const float invDynamicRange = 0.04761905;
+  const float maxCoord = 2.04692414;
+  const float sat = 1.06;
+  vec3 inset = max(mix(x, vec3(dot(x, REC2020_LUMA)), insetMix), vec3(1e-10));
+  vec3 normLog = clamp((log2(inset) - vec3(minLog2)) * invDynamicRange,
+                       vec3(0.0), vec3(maxCoord));
+  vec3 mapped = vec3(agxHdrComponent(normLog.x),
+                     agxHdrComponent(normLog.y),
+                     agxHdrComponent(normLog.z));
+  vec3 linearOut = max(decodeSrgb(mapped), vec3(0.0));
+  if (p.options.x > 0.5 && p.options.x < 1.5)
+    linearOut *= vec3(1.0, 0.85, 0.42);
+  linearOut = max(mix(vec3(dot(linearOut, REC2020_LUMA)), linearOut, sat), vec3(0.0));
+  vec3 outset = (linearOut - insetMix * vec3(dot(linearOut, REC2020_LUMA))) /
+                (1.0 - insetMix);
+  return max(outset, vec3(0.0));
 }
 vec3 encode(vec3 x) {
   return mix(1.055 * pow(max(x, vec3(0)), vec3(1 / 2.4)) - .055, 12.92 * x,
@@ -228,7 +274,7 @@ float meteringWeight(vec2 q) {
                          exp2(2 * p.exposure.z)));
 }
 float meteringBrightness(vec2 q) {
-  return max(dot(max(bt709(sampleScene(q)), vec3(0)), LUMA) * .01, 1e-8);
+  return max(dot(sampleScene(q), REC2020_LUMA) * .01, 1e-8);
 }
 void main() {
   ivec2 at = ivec2(gl_GlobalInvocationID.xy);
@@ -432,20 +478,28 @@ void main() {
     float amount = .2 * p.finish.y + p.environment.w;
     color = (color + bloom * amount) / (1 + amount * .5);
     color *= exp(-2 * dot(center, center) * p.finish.x);
+#ifdef HDR_OUTPUT
+    // Native HDR remains scene-linear in Rec.2020; SDR operators must not
+    // clip highlights to one or clamp wide-gamut colors to BT.709.
+    color = max(color, vec3(0)) * imageLoad(history, ivec2(0)).z;
+    color = max(mix(vec3(dot(color, REC2020_LUMA)), color, p.grade.x), vec3(0)) *
+            max(rec2020(temperature(p.grading2.y)), vec3(0));
+    if (int(p.finish.w) == 2) {
+      color = agxHdrRec2020(color);
+    }
+    if (p.dimensions.z != 2u) {
+      color = bt709(color);
+    }
+    float maxInput = pow(60000.0, p.grade.w);
+    vec3 clamped = clamp(color, vec3(-maxInput), vec3(maxInput));
+    color = sign(clamped) * pow(abs(clamped), vec3(1 / p.grade.w));
+#else
     color = max(bt709(color), vec3(0)) * imageLoad(history, ivec2(0)).z;
     color = mix(vec3(dot(color, LUMA)), color, p.grade.x) *
             temperature(p.grading2.y);
-#ifdef HDR_OUTPUT
-    // Native HDR remains scene-linear; SDR operators must not clip highlights
-    // to one.
-    color = pow(clamp(color, vec3(0), vec3(pow(60000.0, p.grade.w))),
-                vec3(1 / p.grade.w));
-    if (p.dimensions.z == 2u)
-      color = rec2020(color);
-#else
     color = pow(clamp(encode(tone(color)), 0, 1), vec3(1 / p.grade.w));
 #endif
-    imageStore(gradedImage, at, vec4(finiteColor(color), 1));
+    imageStore(gradedImage, at, vec4(finiteDisplayColor(color), 1));
     return;
   }
   if (work.phase == 4u) {
@@ -467,6 +521,6 @@ void main() {
       c += vec3((float(hash & 65535u) / 65535. - .5) * 2. / 255.);
       c = clamp(c, 0, 1);
     }
-    imageStore(displayImage, at, vec4(finiteColor(c), 1));
+    imageStore(displayImage, at, vec4(finiteDisplayColor(c), 1));
   }
 }

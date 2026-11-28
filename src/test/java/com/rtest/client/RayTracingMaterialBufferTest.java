@@ -37,10 +37,13 @@ public final class RayTracingMaterialBufferTest {
         RayTracingLightTree.Data lightTree = RayTracingLightTree.build(
             List.of(changedSurvivor, added), 0, 0, 0, replacement);
         int[] words = lightTree.words();
-        int emitterOffset = words[4];
-        int materialMapOffset = words[6];
-        if (words[emitterOffset + 15] != 1 || words[materialMapOffset] != -1
-                || words[materialMapOffset + 1] != 0) {
+        int sm = words[4];
+        int localBase = words[sm + 7];
+        int localNodeCount = words[localBase];
+        int emitterOffset = localBase + 4 + localNodeCount * 10;
+        int lookupOffset = words[5];
+        if (words[sm + 12] != 1 || words[emitterOffset + 15] != 0
+                || words[lookupOffset] != 1 || words[lookupOffset + 1] != 0) {
             throw new AssertionError("light-tree material indices did not follow stable section spans");
         }
         System.out.println("RayTracing material span tests passed");

@@ -16,17 +16,31 @@ public final class OfflineRenderController {
     private static long frozenSceneRevision = Long.MIN_VALUE;
     private static Environment frozenEnvironment;
     private static long sampleCount;
+    private static boolean hdrCaptureRequested;
 
     private OfflineRenderController() {
     }
 
     public static synchronized boolean handleShortcut(Minecraft minecraft, InputConstants.Key key) {
-        if (key.getValue() != InputConstants.KEY_RSHIFT
-                || minecraft.level == null) {
+        if (minecraft.level == null) {
+            return false;
+        }
+        if (key.getValue() == org.lwjgl.glfw.GLFW.GLFW_KEY_F10) {
+            hdrCaptureRequested = true;
+            LOGGER.info("RTest HDR frame capture requested (F10)");
+            return true;
+        }
+        if (key.getValue() != InputConstants.KEY_RSHIFT) {
             return false;
         }
         toggle(minecraft);
         return true;
+    }
+
+    public static synchronized boolean consumeHdrCapture() {
+        boolean requested = hdrCaptureRequested;
+        hdrCaptureRequested = false;
+        return requested;
     }
 
     /** Shared by the F9 control and Right Shift shortcut. */

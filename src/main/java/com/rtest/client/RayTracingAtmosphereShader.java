@@ -13,10 +13,28 @@ final class RayTracingAtmosphereShader {
             layout(set = 0, binding = 27, rgba32f) uniform readonly image2D atmosphereSkyView;
             layout(set = 0, binding = 28, rgba16f) uniform readonly image2D atmosphereTransmittance;
             layout(set = 0, binding = 37, rgba32f) uniform readonly image2D atmosphereMoonSkyView;
+            layout(set = 0, binding = 45) uniform sampler2D physicalCloudShadowMap;
             // Radius is supplied by the host: (worldY + 64) * .001 + .300 + 6360.
             layout(set = 0, binding = 29, std140) uniform AtmosphereCamera {
                 vec4 parameters;
+                vec4 cloudShadow; // x = originX, y = originZ, z = kh (0 = disabled), w = cloudMidY
             } atmosphereCamera;
+            float physicalCloudShadow(vec3 worldPos, vec3 sunDir, vec3 cameraOrigin) {
+                float kh = atmosphereCamera.cloudShadow.z;
+                if (kh <= 0.0 || sunDir.y <= 0.02) {
+                    return 1.0;
+                }
+                float dh = (atmosphereCamera.cloudShadow.w - worldPos.y) * kh;
+                vec2 relQ = (worldPos.xz - cameraOrigin.xz) * kh
+                    + (sunDir.xz / max(sunDir.y, 0.12)) * dh;
+                vec2 uv = relQ / (2.0 * 24000.0) + 0.5;
+                if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+                    return 1.0;
+                }
+                float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+                float fade = smoothstep(0.0, 0.08, edge);
+                return mix(1.0, textureLod(physicalCloudShadowMap, uv, 0.0).r, fade);
+            }
             const float PHYSICAL_ATM_BOTTOM = 6360.0;
             const float PHYSICAL_ATM_TOP = 6480.0;
             const float PHYSICAL_ATM_PI = 3.141592653589793;

@@ -1,6 +1,6 @@
 package com.rtest.client;
 
-import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -39,6 +39,7 @@ public final class DynamicUploadBatchTest {
         negativeZero[4] = -0.0f;
         checkDelta(zero, negativeZero, false);
         checkSnapshotReuse();
+        checkPackedDeltas();
         System.out.println("Dynamic BLAS packing and material delta reference tests passed");
     }
 
@@ -73,20 +74,25 @@ public final class DynamicUploadBatchTest {
     }
 
     private static void checkDelta(float[] previous, float[] current, boolean force) {
-        int base = 2, stride = 28, prefix = base * stride;
-        float[] actual = new float[prefix + current.length + 28];
-        Arrays.fill(actual, 123.0f);
-        if (previous != null && previous.length == current.length)
-            System.arraycopy(previous, 0, actual, prefix, previous.length);
-        float[] reference = actual.clone();
-        System.arraycopy(current, 0, reference, prefix, current.length);
+        int base = 2, gpuStride = MaterialPalette.GPU_INTS_PER_TRIANGLE, prefix = base * gpuStride;
+        int triCount = current.length / 28;
+        int gpuLen = triCount * gpuStride;
+        int[] actual = new int[prefix + gpuLen + gpuStride];
+        Arrays.fill(actual, 0x12345678);
+        if (previous != null && previous.length == current.length) {
+            int[] prevCompact = MaterialPalette.global().packSection(previous);
+            System.arraycopy(prevCompact, 0, actual, prefix, prevCompact.length);
+        }
+        int[] reference = actual.clone();
+        int[] currCompact = MaterialPalette.global().packSection(current);
+        System.arraycopy(currCompact, 0, reference, prefix, currCompact.length);
         List<long[]> ranges = new ArrayList<>();
-        long bytes = DynamicMaterialDelta.write(FloatBuffer.wrap(actual), base, previous, current,
+        long bytes = DynamicMaterialDelta.write(IntBuffer.wrap(actual), base, previous, current,
             force, (offset, size) -> ranges.add(new long[] {offset, size}));
         require(Arrays.equals(actual, reference), "diff must equal full upload including guards");
         long sum = 0, end = (long)prefix * 4;
         for (long[] range : ranges) {
-            require(range[0] >= end && range[1] > 0 && range[0] + range[1] <= (long)(prefix + current.length) * 4,
+            require(range[0] >= end && range[1] > 0 && range[0] + range[1] <= (long)(prefix + gpuLen) * 4,
                 "dirty range bounds");
             end = range[0] + range[1];
             sum += range[1];
@@ -94,25 +100,26 @@ public final class DynamicUploadBatchTest {
         require(sum == bytes, "byte accounting");
         if (!force && previous != null && Arrays.equals(previous, current)) require(bytes == 0, "unchanged skip");
         if (force || previous == null || previous.length != current.length)
-            require(bytes == (long)current.length * 4, "forced/full publication");
+            require(bytes == (long)gpuLen * 4, "forced/full publication");
     }
     private static void checkSnapshotReuse() {
         float[] snapshot = null;
         float[] current = new float[28 * 100];
-        FloatBuffer target = FloatBuffer.allocate(current.length);
+        IntBuffer target = IntBuffer.allocate(100 * MaterialPalette.GPU_INTS_PER_TRIANGLE);
         for (int frame = 0; frame < 200; frame++) {
             current = current.clone();
-            current[(frame % 100) * 28] = frame + 1;
+            current[(frame % 100) * 28] = (frame + 1) / 200.0F;
             float[] oldSnapshot = snapshot;
             List<long[]> ranges = new ArrayList<>();
             var upload = DynamicMaterialDelta.writeAndRemember(target, 0, snapshot, current,
                 false, (offset, bytes) -> ranges.add(new long[] {offset, bytes}));
             snapshot = upload.snapshot();
             require(snapshot != current, "snapshot must own storage independent from mutable capture");
-            require(Arrays.equals(snapshot, current) && Arrays.equals(target.array(), current), "snapshot/target publication");
+            require(Arrays.equals(snapshot, current) && Arrays.equals(target.array(), MaterialPalette.global().packSection(current)),
+                "snapshot/target publication");
             if (frame > 0) {
                 require(snapshot == oldSnapshot, "stable mesh must reuse snapshot allocation");
-                require(upload.bytes() == 28 * 4, "single changed row must not copy whole mesh");
+                require(upload.bytes() == MaterialPalette.GPU_INTS_PER_TRIANGLE * 4L, "single changed row must not copy whole mesh");
                 require(ranges.size() == 1, "one row flush interval");
             }
             float saved = snapshot[1];
@@ -121,10 +128,67 @@ public final class DynamicUploadBatchTest {
             current[1] = saved;
         }
         float[] resized = new float[56];
-        var replacement = DynamicMaterialDelta.writeAndRemember(FloatBuffer.allocate(56), 0,
+        var replacement = DynamicMaterialDelta.writeAndRemember(
+            IntBuffer.allocate(2 * MaterialPalette.GPU_INTS_PER_TRIANGLE), 0,
             snapshot, resized, false, (offset, bytes) -> { });
         require(replacement.snapshot() != snapshot && replacement.snapshot() != resized
-            && replacement.bytes() == 224, "topology change owns a complete replacement snapshot");
+            && replacement.bytes() == 2L * MaterialPalette.GPU_INTS_PER_TRIANGLE * 4L,
+            "topology change owns a complete replacement snapshot");
+    }
+
+    private static void checkPackedDeltas() {
+        Random random = new Random(20261014);
+        for (int stride : new int[] {64, 112}) {
+            for (int trial = 0; trial < 300; trial++) {
+                int length = 64 * stride;
+                byte[] previous = new byte[length + stride];
+                random.nextBytes(previous);
+                byte[] current = previous.clone();
+                int changedSlots = trial % 65;
+                for (int i = 0; i < changedSlots; i++) current[random.nextInt(length)] ^= 0x5a;
+                for (boolean force : new boolean[] {false, true}) {
+                    var ranges = PackedBufferDelta.ranges(previous, current, length, stride, force);
+                    int base = 37;
+                    byte[] target = new byte[base + previous.length + 19];
+                    Arrays.fill(target, (byte)0x6f);
+                    System.arraycopy(previous, 0, target, base, length);
+                    byte[] reference = target.clone();
+                    System.arraycopy(current, 0, reference, base, length);
+                    List<long[]> flushes = new ArrayList<>();
+                    PackedBufferDelta.write(java.nio.ByteBuffer.wrap(target), base, current, ranges,
+                        (offset, bytes) -> flushes.add(new long[] {offset, bytes}));
+                    require(Arrays.equals(target, reference), "packed delta differs from complete publication");
+                    boolean[] covered = new boolean[64];
+                    int lastEnd = -1;
+                    for (var range : ranges) {
+                        require(range.offset() > lastEnd && range.offset() % stride == 0
+                            && range.length() % stride == 0, "packed runs must be maximal/aligned");
+                        lastEnd = range.offset() + range.length();
+                        Arrays.fill(covered, range.offset() / stride, lastEnd / stride, true);
+                    }
+                    for (int slot = 0; slot < 64; slot++) {
+                        boolean dirty = force || !Arrays.equals(previous, slot * stride, (slot + 1) * stride,
+                            current, slot * stride, (slot + 1) * stride);
+                        require(covered[slot] == dirty, "clean slot uploaded or changed slot missed");
+                    }
+                    require(flushes.size() == ranges.size(), "packed write/flush coverage");
+                    for (int i = 0; i < ranges.size(); i++) {
+                        require(flushes.get(i)[0] == base + ranges.get(i).offset()
+                            && flushes.get(i)[1] == ranges.get(i).length(), "packed flush offset/length");
+                    }
+                }
+            }
+            byte[] zero = new byte[64 * stride];
+            require(PackedBufferDelta.ranges(null, zero, zero.length, stride, false).size() == 1,
+                "initial zero payload still requires initialization");
+            zero[3 * stride + 7] = 1;
+            var one = PackedBufferDelta.ranges(new byte[zero.length], zero, zero.length, stride, false);
+            require(one.size() == 1 && one.getFirst().length() == stride,
+                "one changed slot must upload exactly one record");
+        }
+        rejects(() -> PackedBufferDelta.ranges(new byte[64], new byte[64], 63, 64, false));
+        rejects(() -> PackedBufferDelta.ranges(new byte[63], new byte[64], 64, 64, false));
+        rejects(() -> PackedBufferDelta.ranges(null, new byte[64], 64, 0, false));
     }
 
     private static void require(boolean value, String message) {

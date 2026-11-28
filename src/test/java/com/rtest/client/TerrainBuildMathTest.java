@@ -12,9 +12,9 @@ import java.util.Random;
 public final class TerrainBuildMathTest {
     private static volatile int sink;
     private static final String[] EXPECTED = {
-        "d8d4ee989efccc6c509487a9170ecfc208ff9ae9315a10f9c6ce00a5594066a4",
-        "3c1e233093de2b05bc8a1c5c0d7039ddfa765fb86a8c6dd01885bd7e5294b369",
-        "f99f0ced37da1c8fe464a1fe9acc43c44f5168173f7b1881a20c45ccf3f00db1"
+        "3ec791fbf63230c3082c1e545dac98448432cbcbf5f0fc5abc6a349e9060ca8d",
+        "85c1ca665971f5a4d53c6828b3d44b8be078823d406a24513c797b938d96c2c0",
+        "393b1302db41dde06737c2b69c1f75bfb9be921f21ebcf0096b76487c5b88b50"
     };
 
     public static void main(String[] args) throws Exception {

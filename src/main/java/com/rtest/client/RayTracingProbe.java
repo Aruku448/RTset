@@ -28,20 +28,13 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.culling.Frustum;
-import net.neoforged.api.distmarker.Dist;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.common.EventBusSubscriber;
-import net.neoforged.neoforge.client.event.ClientTickEvent;
-import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
-import net.neoforged.neoforge.event.level.LevelEvent;
 import org.slf4j.Logger;
 
-@EventBusSubscriber(modid = RTest.MOD_ID, value = Dist.CLIENT)
 public final class RayTracingProbe {
     private static final Logger LOGGER = LogUtils.getLogger();
     // A selected-cut change changes active terrain geometry and can trigger TLAS/material updates.
     // Readiness is admitted in bounded batches; this interval only throttles other reselection.
-    private static final long TERRAIN_LOD_SELECTION_INTERVAL_NANOS = 1_000_000_000L;
+    private static final long TERRAIN_LOD_SELECTION_INTERVAL_NANOS = 250_000_000L;
     private static final long TERRAIN_DIRTY_IDLE_FLUSH_NANOS = 250_000_000L;
     private static final long TERRAIN_DIRTY_MAX_BATCH_AGE_NANOS = 2_000_000_000L;
     private static final long RT_RETRY_BASE_DELAY_NANOS = 1_000_000_000L;
@@ -76,21 +69,34 @@ public final class RayTracingProbe {
     private static RayTracingTerrainLod.Builder terrainLodBuilder;
     private static long terrainLodAdmittedBytes;
     private static long terrainLodLastAdmissionNanos;
+    private static long terrainLodLastProxyRevision = -1L;
+    private static boolean terrainLodFarAdmissionDeferred;
     private static final Map<RayTracingTerrainLod.NodeKey, TerrainLodCoarseGeometry> terrainLodCoarseGeometry = new HashMap<>();
     private record TerrainLodCoarseGeometry(RayTracingTerrainLod.Node node,
         RayTracingScene.SceneGeometry.SectionGeometry geometry) { }
     private static final Map<Long, TerrainLodFarNode> terrainLodFarNodes = new HashMap<>();
     private record TerrainLodFarNode(RayTracingTerrainProxyStore.OpaqueNodeMesh payload,
                                    RayTracingTerrainLod.Node node) { }
+    private static final Map<RayTracingTerrainLod.NodeKey, MergedRegionEntry> terrainLodMergedRegions =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<RayTracingTerrainLod.NodeKey, MergedRegionEntry> terrainLodMergedNativeRegions =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private record MergedRegionEntry(List<RayTracingScene.SceneGeometry.SectionGeometry> inputs,
+                                     RayTracingScene.SceneGeometry.SectionGeometry merged) { }
     private record TerrainLodBuildInput(RayTracingTerrainLod.NodeKey key,
-                                       List<RayTracingTerrainLod.SectionInput> sections) { }
+                                       List<RayTracingTerrainLod.SectionInput> sections,
+                                       NativeVoxelLodBuilder.NodeVoxelSnapshot voxelSnapshot) { }
+    private static NativeSceneBridge nativeSceneBridge;
+    private static boolean nativeSceneBridgeAttempted;
     private record TerrainLodCandidate(long id, RayTracingTerrainLod.NodeKey key, double distance,
                                       List<RayTracingTerrainLod.SectionInput> sections) { }
     // The store retains only immutable, opaque proxies; it never owns a ClientLevel or chunk
     // object. 4096 nodes is bounded and covers a useful walked/flew-through horizon without
     // turning the experimental path into an unbounded world cache.
+    private static final long MAX_COARSE_LOD_TRIANGLES = 1_000_000L;
+    private static final int MAX_COARSE_LOD_NODES = 1536;
     private static final RayTracingTerrainProxyStore terrainProxyStore =
-        new RayTracingTerrainProxyStore(4096);
+        new RayTracingTerrainProxyStore(32768);
     private static RayTracingTerrainProxyStore.WorldIdentity terrainProxyIdentity;
     private static final Map<Long, RayTracingTerrainLod.Node> terrainLodResults = new HashMap<>();
     // Scheduler keys are deliberately opaque longs. Keep the lossless NodeKey mapping beside
@@ -154,6 +160,9 @@ public final class RayTracingProbe {
     private static long terrainLodChangeSerial;
     private static RayTracingPbrMaterials pbrMaterials;
     private static final DynamicEntityGeometry dynamicEntities = new DynamicEntityGeometry();
+    private static final LoadedWorldMeshService loadedWorldMesher = new LoadedWorldMeshService();
+    private static final SaveRegionLodLoader saveRegionLodLoader = new SaveRegionLodLoader();
+    private static final MultiplayerLodCache multiplayerLodCache = new MultiplayerLodCache();
     private static DynamicEntityGeometry.Frame lastEntityFrame;
     private static final Set<Long> pendingDirtySections = new LinkedHashSet<>();
     private static long firstPendingDirtyNanos;
@@ -181,12 +190,13 @@ public final class RayTracingProbe {
     // Latched before deferred model preparation. Capture may run while vanilla still owns the
     // current frame, so model redirects must know whether this exact world pass will be cancelled.
     private static boolean vanillaWorldReplacementRequested;
-    // Keep incremental CPU fallback capture below the frame-time spike observed at higher budgets.
-    private static final int SECTIONS_PER_FRAME = 2;
-    // Initial capture has no RT scene to render yet, so spend a moderate amount more frame time
-    // to shorten the blocking activation wait. Once a scene exists, incremental work uses the
-    // lower budget above to protect steady-state frame pacing.
-    private static final int INITIAL_CAPTURE_SECTIONS_PER_FRAME = 4;
+    // Steady-state incremental capture budget; time-boxed in CaptureSession.step() so slow
+    // fallback sections never blow the frame budget while fast/cached sections stream quickly.
+    private static final int SECTIONS_PER_FRAME = 16;
+    // Initial capture has no RT scene to render yet, so spend a larger budget to shorten activation.
+    private static final int INITIAL_CAPTURE_SECTIONS_PER_FRAME = 32;
+    private static final long STEADY_CAPTURE_TIME_BUDGET_NANOS = 6_000_000L;
+    private static final long INITIAL_CAPTURE_TIME_BUDGET_NANOS = 14_000_000L;
     // Bound one transaction as well as one frame. New dirty events remain queued instead of
     // invalidating unrelated work already captured for this transaction.
     // Dirty publication updates acceleration structures and affected material ranges.
@@ -344,6 +354,10 @@ public final class RayTracingProbe {
         // disabled there is no entity/block-entity raster overlay after that replacement, so
         // keeping vanilla world rendering alive is the only correct fallback. Do not let the
         // static terrain RT path make entities disappear behind an incomplete frame.
+        if (!RayTracingClientConfig.INSTANCE.rtTraceDispatchEnabled.get()) {
+            vanillaWorldReplacementRequested = false;
+            return false;
+        }
         if (!RayTracingClientConfig.INSTANCE.dynamicEntityMvpEnabled.get()) {
             vanillaWorldReplacementRequested = false;
             return false;
@@ -356,12 +370,14 @@ public final class RayTracingProbe {
             vanillaWorldReplacementRequested = false;
             return false;
         }
-        // Keep vanilla visible while a section/window update is in flight. The previous RT
-        // image is safe to reuse only until the scene generation changes; cancelling vanilla
-        // during the replacement window can expose an incomplete TLAS/FSR image as a missing
-        // chunk, which is particularly easy to reproduce on the Windows Vulkan path.
-        if (sceneDirty || fullCaptureRequested || pendingFullGeometryBuild != null
-                || pendingGeometryMerge != null || !pendingDirtySections.isEmpty()) {
+        // Keep vanilla visible until an active RT scene is ready; once RT has a presented
+        // frame, background chunk streaming no longer forces double raster+RT rendering.
+        if (smokeGeometry == null
+                && (sceneDirty || fullCaptureRequested || pendingFullGeometryBuild != null)) {
+            vanillaWorldReplacementRequested = false;
+            return false;
+        }
+        if (pendingFullGeometryBuild != null) {
             vanillaWorldReplacementRequested = false;
             return false;
         }
@@ -374,17 +390,6 @@ public final class RayTracingProbe {
 
     public static void markVanillaWorldSkipped() {
         VanillaRenderController.INSTANCE.markWorldSkipped();
-    }
-
-    @SubscribeEvent
-    public static void onRenderLevelAfterOpaqueFeatures(RenderLevelStageEvent.AfterOpaqueFeatures event) {
-        try {
-            prepareLevelRender();
-        } catch (Throwable throwable) {
-            // The event seam is also inside LevelRenderer.render; an exception here must not
-            // escape before the mixin gets a chance to preserve vanilla rendering.
-            abortLevelRenderPreparation(throwable);
-        }
     }
 
     /** Prepares the RT scene after feature submission, before level-render cancellation. */
@@ -449,6 +454,10 @@ public final class RayTracingProbe {
             pbrMaterials = new RayTracingPbrMaterials(minecraft.getResourceManager());
             ItemModelGeometryAdapter.setPbrSampler(pbrMaterials);
             BlockEntityModelGeometryAdapter.setPbrSampler(pbrMaterials);
+            loadedWorldMesher.reset();
+        saveRegionLodLoader.reset();
+        multiplayerLodCache.reset();
+            loadedWorldMesher.ingestLoadedWindow(minecraft.level, camera, renderDistanceChunks);
             LOGGER.info("RTest queued incremental Vulkan section capture with activation freeze");
         }
 
@@ -480,6 +489,74 @@ public final class RayTracingProbe {
         if (!smokeTestStarted) {
             return;
         }
+        // Voxy-style immediate loaded-world meshing: ingest loaded sections and build Rust
+        // Binary Greedy Meshing geometry on background workers so the world enters the RT
+        // render pipeline immediately without waiting for full per-block capture.
+        NativeSceneBridge voxelBridge = ensureNativeSceneBridge();
+        if (voxelBridge != null) {
+            int camCx = cameraChunkX(camera);
+            int camCz = cameraChunkZ(camera);
+            loadedWorldMesher.evictOutsideWindow(camCx, camCz, renderDistanceChunks);
+            loadedWorldMesher.ingestLoadedWindow(minecraft.level, camera, renderDistanceChunks);
+            loadedWorldMesher.dispatch(minecraft.level, voxelBridge, 128);
+            List<RayTracingScene.SceneGeometry.SectionGeometry> readyVoxelSections =
+                loadedWorldMesher.drainCompleted();
+            if (!readyVoxelSections.isEmpty()) {
+                if (smokeGeometry == null) {
+                    smokeGeometry = RayTracingScene.SceneGeometry.fromVoxelSections(
+                        readyVoxelSections, camera.position(), renderDistanceChunks, pbrMaterials);
+                    fullCaptureRequested = false;
+                    sceneDirty = false;
+                    if (captureSession != null && !partialCapture) {
+                        captureSession.close();
+                        captureSession = null;
+                    }
+                    capturedWindowChunkX = cameraChunkX(camera);
+                    capturedWindowChunkZ = cameraChunkZ(camera);
+                    queuedWindowChunkX = capturedWindowChunkX;
+                    queuedWindowChunkZ = capturedWindowChunkZ;
+                    queuedWindowValid = true;
+                    capturedWindowValid = true;
+                    LOGGER.info("RTest published initial loaded-world Rust mesh ({} sections, {} triangles)",
+                        readyVoxelSections.size(), smokeGeometry.triangleCount());
+                } else if (pendingGeometryMerge == null && pendingFullGeometryBuild == null) {
+                    final int chunkX = cameraChunkX(camera);
+                    final int chunkZ = cameraChunkZ(camera);
+                    loadedWorldMesher.evictOutsideWindow(chunkX, chunkZ, renderDistanceChunks);
+                    Set<Long> replaceKeys = new LinkedHashSet<>();
+                    for (RayTracingScene.SceneGeometry.SectionGeometry sec : readyVoxelSections) {
+                        replaceKeys.add(new BlockPos(sec.originX, sec.originY, sec.originZ).asLong());
+                    }
+                    final RayTracingScene.SceneGeometry baseGeometry = smokeGeometry;
+                    for (RayTracingScene.SceneGeometry.SectionGeometry existing : baseGeometry.sections) {
+                        int sx = existing.originX >> 4;
+                        int sz = existing.originZ >> 4;
+                        if (Math.abs(sx - chunkX) > renderDistanceChunks
+                                || Math.abs(sz - chunkZ) > renderDistanceChunks) {
+                            replaceKeys.add(new BlockPos(existing.originX, existing.originY, existing.originZ).asLong());
+                        }
+                    }
+                    final net.minecraft.world.phys.Vec3 camPos = camera.position();
+                    final int rd = renderDistanceChunks;
+                    final long gen = sceneGeneration;
+                    final ClientLevel lvl = capturedLevel;
+                    final Set<Long> window = new LinkedHashSet<>();
+                    for (BlockPos origin : RayTracingScene.SceneGeometry.requestedSectionOrigins(
+                            minecraft.level, camera, renderDistanceChunks)) {
+                        window.add(origin.asLong());
+                    }
+                    pendingGeometryMerge = CompletableFuture.supplyAsync(() -> {
+                        RayTracingScene.SceneGeometry delta = RayTracingScene.SceneGeometry.fromVoxelDelta(
+                            readyVoxelSections, camPos, rd);
+                        RayTracingScene.SceneGeometry merged = baseGeometry.replaceSections(
+                            replaceKeys, delta, camPos);
+                        return new DirtyGeometryMerge(
+                            merged, Set.copyOf(window), Set.copyOf(replaceKeys),
+                            chunkX, chunkZ, gen, lvl);
+                    }, GEOMETRY_MERGE_EXECUTOR);
+                }
+            }
+        }
         // Build/select the coarse terrain even while the first complete snapshot is frozen.
         // RT presentation may be gated on scene size, so waiting for a successful RT frame
         // before advancing LOD would deadlock oversized scenes on vanilla forever.
@@ -509,6 +586,9 @@ public final class RayTracingProbe {
             queueCameraWindowUpdate(minecraft.level, camera, renderDistanceChunks);
         }
 
+        if (voxelBridge != null && smokeGeometry != null && fullCaptureRequested) {
+            fullCaptureRequested = false;
+        }
         if (captureSession == null) {
             long dirtyNow = System.nanoTime();
             boolean dirtyBatchReady = pendingDirtySections.size() >= SECTIONS_PER_TRANSACTION
@@ -588,7 +668,10 @@ public final class RayTracingProbe {
             int sectionBudget = smokeGeometry == null
                 ? INITIAL_CAPTURE_SECTIONS_PER_FRAME
                 : SECTIONS_PER_FRAME;
-            boolean complete = captureSession.step(sectionBudget);
+            long timeBudgetNanos = smokeGeometry == null
+                ? INITIAL_CAPTURE_TIME_BUDGET_NANOS
+                : STEADY_CAPTURE_TIME_BUDGET_NANOS;
+            boolean complete = captureSession.step(sectionBudget, timeBudgetNanos);
             if (complete) {
                 RayTracingScene.SceneGeometry.CaptureSession finished = captureSession;
                 boolean completedPartial = partialCapture;
@@ -705,6 +788,10 @@ public final class RayTracingProbe {
             return;
         }
         finishDeferredEntityCapture();
+        if (!RayTracingClientConfig.INSTANCE.rtTraceDispatchEnabled.get()) {
+            VanillaRenderController.INSTANCE.markRtResult(false);
+            return;
+        }
         RayTracingScene.SceneGeometry renderGeometry = activeGeometry == null ? smokeGeometry : activeGeometry;
         if (renderGeometry.triangleCount() > MAX_TRIANGLES_BEFORE_TERRAIN_LOD_READY) {
             // Never submit an unculled oversized snapshot, even if LOD was disabled after a
@@ -921,6 +1008,9 @@ public final class RayTracingProbe {
         if (!smokeTestStarted || dirty.isEmpty()) {
             return;
         }
+        if (loaded) {
+            loadedWorldMesher.ingestChunk(level, chunkPosition, Minecraft.getInstance().gameRenderer.mainCamera());
+        }
         pendingDirtySections.addAll(dirty);
         pendingCaptureSections.addAll(dirty);
         notePendingDirtyEvents();
@@ -1014,6 +1104,7 @@ public final class RayTracingProbe {
         }
         if (smokeTestStarted && isWithinCaptureWindow(
                 new ChunkPos(origin.getX() >> 4, origin.getZ() >> 4))) {
+            loadedWorldMesher.markSectionDirty(net.minecraft.core.SectionPos.asLong(origin));
             pendingDirtySections.add(origin.asLong());
             pendingCaptureSections.add(origin.asLong());
             notePendingDirtyEvents();
@@ -1287,11 +1378,47 @@ public final class RayTracingProbe {
         }
         if (changedOrigins.isEmpty()) return;
 
+        boolean bridgeActive = nativeSceneBridge != null;
         Map<RayTracingTerrainLodScheduler.NodeKey, RayTracingTerrainLodScheduler.NodeVersion> versions =
             new HashMap<>(terrainLodNodeVersions);
         for (Map.Entry<Long, RayTracingTerrainLod.NodeKey> affected : affectedNodes.entrySet()) {
             long id = affected.getKey();
             RayTracingTerrainLod.NodeKey nodeKey = affected.getValue();
+            if (bridgeActive) {
+                long fp = 1L;
+                int count = 0;
+                for (Map.Entry<Long, RayTracingScene.SceneGeometry.SectionGeometry> replacement
+                        : changedNext.entrySet()) {
+                    RayTracingScene.SceneGeometry.SectionGeometry section = replacement.getValue();
+                    if (terrainLodParentKey(section, nodeKey.level()).equals(nodeKey)) {
+                        fp = 31L * fp + (((long)section.vertexFingerprint() << 32)
+                            ^ (section.materialFingerprint & 0xffffffffL));
+                        count++;
+                    }
+                }
+                RayTracingTerrainLodScheduler.NodeKey schedulerKey =
+                    new RayTracingTerrainLodScheduler.NodeKey(id);
+                if (count == 0 && !terrainLodInputs.containsKey(id)) {
+                    terrainLodFingerprints.remove(id);
+                    terrainLodHierarchyKeys.remove(nodeKey);
+                    versions.remove(schedulerKey);
+                    invalidateTerrainLodNode(id, schedulerKey);
+                    continue;
+                }
+                terrainLodInputs.putIfAbsent(id, List.of());
+                Long oldFingerprint = terrainLodFingerprints.get(id);
+                long nextFp = count > 0 ? fp : terrainLodFingerprints.getOrDefault(id, 1L);
+                terrainLodFingerprints.put(id, nextFp);
+                terrainLodHierarchyKeys.add(nodeKey);
+                if (oldFingerprint == null || oldFingerprint.longValue() != nextFp) {
+                    RayTracingTerrainLodScheduler.NodeVersion oldVersion = versions.get(schedulerKey);
+                    long nodeGeneration = oldVersion == null ? 1L : oldVersion.nodeGeneration() + 1L;
+                    versions.put(schedulerKey,
+                        new RayTracingTerrainLodScheduler.NodeVersion(nodeGeneration, nextFp));
+                    invalidateTerrainLodNode(id, schedulerKey);
+                }
+                continue;
+            }
             List<RayTracingTerrainLod.SectionInput> updated = new ArrayList<>(
                 terrainLodInputs.getOrDefault(id, List.of()));
             updated.removeIf(input -> changedOrigins.contains(
@@ -1389,23 +1516,34 @@ public final class RayTracingProbe {
             activeGeometry = smokeGeometry;
             return;
         }
-        int radius = RayTracingClientConfig.INSTANCE.terrainLodNativeRadiusChunks.get();
+        int configuredRadius = RayTracingClientConfig.INSTANCE.terrainLodNativeRadiusChunks.get();
+        int radius = Math.min(Math.max(1, smokeGeometry.renderDistanceChunks), configuredRadius);
         int maxLevel = Math.min(RayTracingTerrainLod.MAX_HIERARCHY_LEVEL,
             RayTracingClientConfig.INSTANCE.terrainLodMaxLevel.get());
         boolean farCacheEnabled = RayTracingClientConfig.INSTANCE.terrainLodFarCacheEnabled.get();
-        int farRadius = Math.min(smokeGeometry.renderDistanceChunks,
-            Math.max(radius, RayTracingClientConfig.INSTANCE.terrainLodFarRadiusChunks.get()));
+        boolean singleplayerSave = Minecraft.getInstance().getSingleplayerServer() != null;
+        boolean farProxyEnabled = farCacheEnabled || singleplayerSave;
+        int configuredFarRadius = Math.max(radius, RayTracingClientConfig.INSTANCE.terrainLodFarRadiusChunks.get());
+        int farRadius = farProxyEnabled
+            ? configuredFarRadius
+            : Math.min(smokeGeometry.renderDistanceChunks, configuredFarRadius);
         RayTracingTerrainProxyStore.WorldIdentity proxyIdentity =
             ensureTerrainProxyIdentity(capturedLevel == null ? Minecraft.getInstance().level : capturedLevel);
-        if (!farCacheEnabled && proxyIdentity != null) {
+        if (!farProxyEnabled && proxyIdentity != null) {
             terrainProxyStore.clear(proxyIdentity);
         }
         int budget = RayTracingClientConfig.INSTANCE.terrainLodBuildBudget.get();
         int queueLimit = RayTracingClientConfig.INSTANCE.terrainLodQueueLimit.get();
+        if (nativeSceneBridge != null) {
+            budget = Math.max(budget, 32);
+            queueLimit = Math.max(queueLimit, 128);
+        }
         boolean gpuTraversalRequested = RayTracingClientConfig.INSTANCE.terrainLodGpuTraversalEnabled.get();
+        boolean whiteRoughLod = RayTracingClientConfig.INSTANCE.terrainLodWhiteRoughMaterial.get();
         long config = 31L * radius + 37L * maxLevel + 41L * budget + 43L * queueLimit
             + 61L * farRadius + (farCacheEnabled ? 67L : 71L)
-            + (gpuTraversalRequested ? 73L : 79L);
+            + (gpuTraversalRequested ? 73L : 79L)
+            + (whiteRoughLod ? 83L : 89L);
         int cx = cameraChunkX(camera);
         int cz = cameraChunkZ(camera);
         boolean configChanged = config != terrainLodConfigFingerprint;
@@ -1436,20 +1574,40 @@ public final class RayTracingProbe {
         boolean compositionNeeded = sourceChanged || windowChanged;
         if (terrainLodScheduler == null || configChanged) {
             closeTerrainLodScheduler();
-            RayTracingTerrainLod.Builder builder = new RayTracingTerrainLod.Builder();
+            NativeSceneBridge bridge = ensureNativeSceneBridge();
+            RayTracingTerrainLod.Builder builder = bridge == null ? new RayTracingTerrainLod.Builder() : null;
             terrainLodBuilder = builder;
+            ThreadLocal<RayTracingTerrainLod.Builder> fallbackBuilder = ThreadLocal.withInitial(RayTracingTerrainLod.Builder::new);
             long[] builderGeneration = {Long.MIN_VALUE};
-            terrainLodScheduler = new RayTracingTerrainLodScheduler<>(1, queueLimit,
+            int lodThreads = bridge != null
+                ? Math.max(2, Math.min(6, Runtime.getRuntime().availableProcessors() - 1))
+                : 1;
+            terrainLodScheduler = new RayTracingTerrainLodScheduler<>(lodThreads, queueLimit,
                 request -> {
                     TerrainLodBuildInput input = terrainLodWorkerInputs.get(request.token());
                     if (input == null) {
                         throw new java.util.concurrent.CancellationException("LOD inputs retired");
                     }
-                    if (builderGeneration[0] != request.worldGeneration()) {
-                        builder.clear();
-                        builderGeneration[0] = request.worldGeneration();
+                    if (bridge != null && input.voxelSnapshot() != null) {
+                        RayTracingTerrainLod.Node nativeNode = NativeVoxelLodBuilder.buildNode(
+                            bridge, input.key(), input.voxelSnapshot());
+                        if (nativeNode != null) {
+                            return nativeNode;
+                        }
                     }
-                    return builder.buildNode(input.key(), input.sections(),
+                    if (bridge != null && input.sections().isEmpty()) {
+                        return RayTracingTerrainLod.Node.fromMesh(input.key(), new float[0], new float[0]);
+                    }
+                    RayTracingTerrainLod.Builder localBuilder = lodThreads == 1 ? builder : fallbackBuilder.get();
+                    if (lodThreads == 1) {
+                        if (builderGeneration[0] != request.worldGeneration()) {
+                            localBuilder.clear();
+                            builderGeneration[0] = request.worldGeneration();
+                        }
+                    } else {
+                        localBuilder.clear();
+                    }
+                    return localBuilder.buildNode(input.key(), input.sections(),
                         () -> !terrainLodWorkerInputs.containsKey(request.token()));
             });
             terrainLodConfigFingerprint = config;
@@ -1457,15 +1615,17 @@ public final class RayTracingProbe {
             windowChanged = true;
             compositionNeeded = true;
         }
+        boolean bridgeActive = nativeSceneBridge != null;
         boolean fullSourceRebuild = sourceChanged && (terrainLodSourceGeometry == null
-            || smokeGeometry.revision() != terrainLodSourceGeometry.revision() || configChanged);
+            || configChanged
+            || (!bridgeActive && smokeGeometry.revision() != terrainLodSourceGeometry.revision()));
         if (fullSourceRebuild) {
             terrainLodSourceGeneration++;
             // LOD meshes depend on the source snapshot, not the camera. Keep this generation
             // stable as the view crosses chunks so in-flight parent builds remain publishable.
             terrainLodWindowGeneration = terrainLodSourceGeneration;
             terrainLodSourceGeometry = smokeGeometry;
-            if (farCacheEnabled && proxyIdentity != null) {
+            if (farCacheEnabled && !singleplayerSave && proxyIdentity != null) {
                 // A newly captured section is authoritative for every parent that contains it.
                 // Remove an older proxy before its replacement worker completes; never render a
                 // stale parent while the native source is already available.
@@ -1475,6 +1635,7 @@ public final class RayTracingProbe {
             }
             terrainLodCoarseGeometry.clear();
             terrainLodLastAdmissionNanos = 0;
+            terrainLodLastProxyRevision = -1L;
             terrainLodResults.clear();
             terrainLodInputs.clear();
             terrainLodFingerprints.clear();
@@ -1503,18 +1664,24 @@ public final class RayTracingProbe {
                 // A section participates in each parent level. Share one immutable view over
                 // the already-owned section arrays instead of cloning multi-megabyte arrays
                 // once per level.
-                RayTracingTerrainLod.SectionInput input = RayTracingTerrainLod.SectionInput.viewOf(
-                    section.originX, section.originY, section.originZ,
-                    section.vertices, section.materialData,
-                    ((long)section.vertexFingerprint() << 32)
-                        ^ (section.materialFingerprint & 0xffffffffL));
+                RayTracingTerrainLod.SectionInput input = bridgeActive
+                    ? null
+                    : RayTracingTerrainLod.SectionInput.viewOf(
+                        section.originX, section.originY, section.originZ,
+                        section.vertices, section.materialData,
+                        ((long)section.vertexFingerprint() << 32)
+                            ^ (section.materialFingerprint & 0xffffffffL));
                 for (int level = 1; level <= maxLevel; level++) {
                     RayTracingTerrainLod.NodeKey key = new RayTracingTerrainLod.NodeKey(level,
                         Math.floorDiv(sx, 1 << level), Math.floorDiv(sy, 1 << level),
                         Math.floorDiv(sz, 1 << level));
                     terrainLodHierarchyKeys.add(key);
                     long id = terrainLodId(key);
-                    terrainLodInputs.computeIfAbsent(id, ignored -> new ArrayList<>()).add(input);
+                    if (input != null) {
+                        terrainLodInputs.computeIfAbsent(id, ignored -> new ArrayList<>()).add(input);
+                    } else {
+                        terrainLodInputs.putIfAbsent(id, List.of());
+                    }
                 }
             }
             for (Map.Entry<Long, List<RayTracingTerrainLod.SectionInput>> entry : terrainLodInputs.entrySet()) {
@@ -1529,8 +1696,11 @@ public final class RayTracingProbe {
             terrainLodNodeVersions = Map.copyOf(versions);
         } else if (sourceChanged) {
             updateTerrainLodInputsIncrementally(terrainLodSourceGeometry, smokeGeometry,
-                maxLevel, farCacheEnabled ? proxyIdentity : null);
+                maxLevel, farCacheEnabled && !singleplayerSave ? proxyIdentity : null);
             terrainLodSourceGeometry = smokeGeometry;
+            // Real sections entered or exited smokeGeometry: re-evaluate the real-vs-LOD cut
+            // immediately so real chunks and far-LOD proxies swap cleanly without overlap.
+            terrainLodSelectionDirty = true;
         }
         if (windowChanged) {
             terrainLodCameraChunkX = cx;
@@ -1546,10 +1716,13 @@ public final class RayTracingProbe {
         long admissionNow = System.nanoTime();
         int admissionBudget = pendingTerrainGeometryComposition == null && !terrainLodCompositionPending
                 && admissionNow - terrainLodLastAdmissionNanos >= TERRAIN_LOD_SELECTION_INTERVAL_NANOS
-            ? Math.max(budget, 8) : 0;
+            ? Math.max(budget, nativeSceneBridge != null ? 64 : 8) : 0;
+        long publishBudgetBytes = Math.max(
+            (long)RayTracingClientConfig.INSTANCE.terrainLodPublishBudgetKiB.get() << 10,
+            nativeSceneBridge != null ? (16L << 20) : 0L);
         for (RayTracingTerrainLodScheduler.Result<RayTracingTerrainLod.Node> result :
                 terrainLodScheduler.poll(admissionBudget,
-                    (long)RayTracingClientConfig.INSTANCE.terrainLodPublishBudgetKiB.get() << 10,
+                    publishBudgetBytes,
                     node -> node.mesh().byteSize(), terrainLodSourceGeneration,
                     terrainLodWindowGeneration, terrainLodNodeVersions)) {
             long id = result.request().nodeKey().nodeId();
@@ -1558,14 +1731,21 @@ public final class RayTracingProbe {
             terrainLodWorkerTokens.remove(id, result.request().token());
             RayTracingTerrainLod.NodeKey key = terrainLodNodeKey(id);
             if (key != null && key.equals(result.value().key())) {
-                terrainLodResults.put(id, result.value());
+                if (result.value().ready() || nativeSceneBridge == null) {
+                    terrainLodResults.put(id, result.value());
+                } else {
+                    terrainLodBlocked.add(id);
+                }
                 terrainLodAdmittedBytes += result.value().mesh().byteSize();
                 terrainLodLastAdmissionNanos = admissionNow;
                 terrainLodChangeSerial++;
                 if (farCacheEnabled && proxyIdentity != null && result.value().ready()) {
-                    terrainProxyStore.load(proxyIdentity, key, sceneGeneration,
-                        terrainLodFingerprints.getOrDefault(id, 0L),
-                        RayTracingTerrainProxyStore.OpaqueNodeMesh.from(result.value().mesh()));
+                    long fp = terrainLodFingerprints.getOrDefault(id, 0L);
+                    RayTracingTerrainProxyStore.OpaqueNodeMesh proxyMesh =
+                        RayTracingTerrainProxyStore.OpaqueNodeMesh.from(result.value().mesh());
+                    terrainProxyStore.load(proxyIdentity, key, sceneGeneration, fp, proxyMesh);
+                    Minecraft mc = Minecraft.getInstance();
+                    multiplayerLodCache.saveNodeAsync(mc, mc.level, key, fp, proxyMesh);
                 }
                 terrainLodSelectionDirty = true;
                 terrainLodCompositionPending = true;
@@ -1581,6 +1761,25 @@ public final class RayTracingProbe {
             LOGGER.warn("RTest terrain LOD worker failed for request {}", failure.request(), failure.cause());
         }
 
+        if (farProxyEnabled && proxyIdentity != null) {
+            Minecraft mc = Minecraft.getInstance();
+            if (nativeSceneBridge != null && mc.level != null
+                    && (windowChanged || terrainLodSelection == null || terrainLodDiagnosticFrame % 15L == 0L)) {
+                if (singleplayerSave) {
+                    saveRegionLodLoader.scheduleAroundCamera(
+                        mc.getSingleplayerServer(), mc.level.dimension(), cx, cz,
+                        farRadius, maxLevel, nativeSceneBridge, terrainProxyStore,
+                        proxyIdentity, sceneGeneration);
+                } else if (farCacheEnabled) {
+                    multiplayerLodCache.loadNearbyAsync(
+                        mc, mc.level, cx, cz, farRadius,
+                        terrainProxyStore, proxyIdentity, sceneGeneration);
+                }
+            }
+            if (terrainProxyStore.revision() != terrainLodLastProxyRevision) {
+                terrainLodSelectionDirty = true;
+            }
+        }
         long selectionNow = System.nanoTime();
         boolean selectionUpdateDue = pendingTerrainGeometryComposition == null && terrainLodSelectionDirty
             && (sourceChanged || windowChanged || terrainLodSelection == null || terrainLodCompositionPending
@@ -1592,76 +1791,162 @@ public final class RayTracingProbe {
             Map<Long, RayTracingTerrainLod.Node> availableTerrainNodes = new HashMap<>(terrainLodResults);
             boolean farAdmissionDeferred = false;
             Set<Long> liveFarIds = new HashSet<>();
-            if (farCacheEnabled && proxyIdentity != null) {
+            if (farProxyEnabled && proxyIdentity != null) {
+                long currentRev = terrainProxyStore.revision();
+                boolean needSnapshot = currentRev != terrainLodLastProxyRevision
+                    || terrainLodFarAdmissionDeferred
+                    || terrainLodFarNodes.isEmpty();
                 // Build overlap membership once. Scanning every native section for every
                 // cached proxy was quadratic in the loaded scene and cache sizes.
                 Set<RayTracingTerrainLod.NodeKey> nativeParents = new HashSet<>();
+                Set<Long> nativeChunkColumns = new HashSet<>();
                 for (RayTracingScene.SceneGeometry.SectionGeometry section : smokeGeometry.sections) {
+                    int csx = Math.floorDiv(section.originX, RayTracingTerrainLod.SECTION_SIZE);
+                    int csz = Math.floorDiv(section.originZ, RayTracingTerrainLod.SECTION_SIZE);
+                    nativeChunkColumns.add(((long)csx << 32) | (csz & 0xffffffffL));
                     for (int level = 1; level <= maxLevel; level++) {
                         nativeParents.add(terrainLodParentKey(section, level));
                     }
                 }
-                long meshByteBudget = (long)RayTracingClientConfig.INSTANCE.terrainLodPublishBudgetKiB.get() << 10;
-                boolean allowFarAdmission = admissionBudget > 0 || terrainLodAdmittedBytes > 0;
-                int restored = 0;
-                for (RayTracingTerrainProxyStore.NodeSnapshot snapshot
-                        : terrainProxyStore.snapshot(proxyIdentity).nodes()) {
-                    RayTracingTerrainLod.NodeKey key = snapshot.id().nodeKey();
-                    if (key.level() <= 0 || key.level() > maxLevel
-                            || distanceToNode(key, camera) > farRadius * 16.0
-                            || nativeParents.contains(key)) continue;
-                    long id = terrainLodId(key);
-                    if (terrainLodResults.containsKey(id)) continue;
-                    liveFarIds.add(id);
-                    TerrainLodFarNode cached = terrainLodFarNodes.get(id);
-                    RayTracingTerrainLod.Node node;
-                    if (cached != null && cached.payload() == snapshot.mesh()) {
-                        node = cached.node();
-                    } else {
-                        long bytes = snapshot.mesh().byteSize();
-                        if (!allowFarAdmission || restored >= 8
-                                || terrainLodAdmittedBytes > 0 && bytes > meshByteBudget - terrainLodAdmittedBytes) {
-                            farAdmissionDeferred = true;
+                if (needSnapshot) {
+                    terrainLodLastProxyRevision = currentRev;
+                    long meshByteBudget = Math.max(
+                        (long)RayTracingClientConfig.INSTANCE.terrainLodPublishBudgetKiB.get() << 10,
+                        nativeSceneBridge != null ? (32L << 20) : 0L);
+                    boolean allowFarAdmission = admissionBudget > 0 || terrainLodAdmittedBytes > 0;
+                    int restored = 0;
+                    for (RayTracingTerrainProxyStore.NodeSnapshot snapshot
+                            : terrainProxyStore.snapshot(proxyIdentity).nodes()) {
+                        RayTracingTerrainLod.NodeKey key = snapshot.id().nodeKey();
+                        double nodeDist = distanceToNode(key, camera);
+                        if (key.level() < 0 || key.level() > maxLevel
+                                || nodeDist > farRadius * 16.0) continue;
+                        if (key.level() == 0 && nodeDist < radius * 16.0
+                                && nativeChunkColumns.contains(((long)key.x() << 32) | (key.z() & 0xffffffffL))) {
                             continue;
                         }
-                        node = RayTracingTerrainLod.Node.fromMesh(
-                            key, snapshot.mesh().vertices(), snapshot.mesh().materialData());
-                        terrainLodFarNodes.put(id, new TerrainLodFarNode(snapshot.mesh(), node));
-                        terrainLodAdmittedBytes += bytes;
-                        terrainLodLastAdmissionNanos = admissionNow;
-                        terrainLodCompositionPending = true;
-                        restored++;
+                        long id = terrainLodId(key);
+                        if (nodeDist < radius * 16.0 && terrainLodResults.containsKey(id)) continue;
+                        liveFarIds.add(id);
+                        TerrainLodFarNode cached = terrainLodFarNodes.get(id);
+                        RayTracingTerrainLod.Node node;
+                        if (cached != null && cached.payload() == snapshot.mesh()) {
+                            node = cached.node();
+                        } else {
+                            long bytes = snapshot.mesh().byteSize();
+                            if (!allowFarAdmission || restored >= 512
+                                    || terrainLodAdmittedBytes > 0 && bytes > meshByteBudget - terrainLodAdmittedBytes) {
+                                farAdmissionDeferred = true;
+                                continue;
+                            }
+                            node = RayTracingTerrainLod.Node.adoptMesh(
+                                key, snapshot.mesh().rawVertices(), snapshot.mesh().rawMaterialData(),
+                                snapshot.mesh().contentFingerprint());
+                            terrainLodFarNodes.put(id, new TerrainLodFarNode(snapshot.mesh(), node));
+                            terrainLodAdmittedBytes += bytes;
+                            terrainLodLastAdmissionNanos = admissionNow;
+                            terrainLodCompositionPending = true;
+                            restored++;
+                        }
+                        if (node.ready()) availableTerrainNodes.put(id, node);
                     }
-                    if (node.ready()) availableTerrainNodes.put(id, node);
+                    terrainLodFarNodes.keySet().retainAll(liveFarIds);
+                } else {
+                    for (Map.Entry<Long, TerrainLodFarNode> entry : terrainLodFarNodes.entrySet()) {
+                        long id = entry.getKey();
+                        RayTracingTerrainLod.Node node = entry.getValue().node();
+                        if (!node.ready()) continue;
+                        RayTracingTerrainLod.NodeKey key = node.key();
+                        double nodeDist = distanceToNode(key, camera);
+                        if (nodeDist > farRadius * 16.0) continue;
+                        if (key.level() == 0 && nodeDist < radius * 16.0
+                                && nativeChunkColumns.contains(((long)key.x() << 32) | (key.z() & 0xffffffffL))) {
+                            continue;
+                        }
+                        if (nodeDist < radius * 16.0 && terrainLodResults.containsKey(id)) continue;
+                        availableTerrainNodes.put(id, node);
+                    }
                 }
+            } else {
+                terrainLodFarNodes.clear();
             }
-            terrainLodFarNodes.keySet().retainAll(liveFarIds);
+            terrainLodFarAdmissionDeferred = farAdmissionDeferred;
 
             // Unready LOD keys and native leaves are implicit fallbacks. They never need nodes in
             // the selector: retaining only ready coarse nodes preserves the selected cut while
             // avoiding one selection step per native section on RD32 worlds.
             Set<Long> previousSelected = new HashSet<>(terrainLodSelected);
             List<RayTracingTerrainLod.Node> hierarchyNodes = new ArrayList<>(availableTerrainNodes.size());
+            double levelTwoMinDistance = Math.max(radius + 4, 16) * 16.0;
             for (RayTracingTerrainLod.Node node : availableTerrainNodes.values()) {
-                if (node.key().level() > 0 && node.ready()) hierarchyNodes.add(node);
+                if (node.key().level() >= 0 && node.ready()) {
+                    if (node.key().level() >= 2 && distanceToNode(node.key(), camera) < levelTwoMinDistance) {
+                        continue;
+                    }
+                    hierarchyNodes.add(node);
+                }
             }
             RayTracingTerrainLod.Hierarchy hierarchy = RayTracingTerrainLod.fromNodes(hierarchyNodes);
             double enterDistance = radius * 16.0;
             double exitDistance = Math.max(0.0, (radius - 1) * 16.0);
+            Set<Long> allNativeColumns = new HashSet<>();
+            for (RayTracingScene.SceneGeometry.SectionGeometry section : smokeGeometry.sections) {
+                int csx = Math.floorDiv(section.originX, RayTracingTerrainLod.SECTION_SIZE);
+                int csz = Math.floorDiv(section.originZ, RayTracingTerrainLod.SECTION_SIZE);
+                allNativeColumns.add(((long)csx << 32) | (csz & 0xffffffffL));
+            }
+            Set<RayTracingTerrainLod.NodeKey> selectNativeLeaves = new HashSet<>();
+            for (RayTracingScene.SceneGeometry.SectionGeometry section : smokeGeometry.sections) {
+                int csx = Math.floorDiv(section.originX, RayTracingTerrainLod.SECTION_SIZE);
+                int csz = Math.floorDiv(section.originZ, RayTracingTerrainLod.SECTION_SIZE);
+                int baseX = Math.floorDiv(csx, 2) * 2;
+                int baseZ = Math.floorDiv(csz, 2) * 2;
+                int presentCols = 0;
+                for (int dx = 0; dx < 2; dx++) {
+                    for (int dz = 0; dz < 2; dz++) {
+                        if (allNativeColumns.contains(((long)(baseX + dx) << 32) | ((baseZ + dz) & 0xffffffffL))) {
+                            presentCols++;
+                        }
+                    }
+                }
+                if (presentCols == 4) {
+                    selectNativeLeaves.add(terrainLodKey(section));
+                }
+            }
             terrainLodSelection = hierarchy.select(
                 new RayTracingTerrainLod.View(camera.position().x, camera.position().y, camera.position().z,
                     1.0, Math.PI * 0.5),
                 new RayTracingTerrainLod.Hysteresis(enterDistance, exitDistance,
                     Double.MAX_VALUE, Double.MAX_VALUE),
-                terrainLodSelectedKeys);
+                terrainLodSelectedKeys,
+                selectNativeLeaves);
             terrainLodAvailableNodes = Map.copyOf(availableTerrainNodes);
             terrainLodSelected.clear();
             terrainLodSelectedKeys.clear();
+            record SelectedWithDist(RayTracingTerrainLod.NodeKey key, double dist, long id, long tris) {}
+            List<SelectedWithDist> orderedSelected = new ArrayList<>(terrainLodSelection.nodes().size());
             for (RayTracingTerrainLod.NodeKey key : terrainLodSelection.nodes()) {
-                if (key.level() > 0) {
-                    terrainLodSelected.add(terrainLodId(key));
-                    terrainLodSelectedKeys.add(key);
+                double dist = distanceToNode(key, camera);
+                if (key.level() > 0 || (!terrainLodHierarchyKeys.contains(key) || dist >= enterDistance)) {
+                    long id = terrainLodId(key);
+                    RayTracingTerrainLod.Node n = availableTerrainNodes.get(id);
+                    long tris = n != null && n.mesh() != null ? n.mesh().triangleCount() : 0L;
+                    orderedSelected.add(new SelectedWithDist(key, dist, id, tris));
                 }
+            }
+            orderedSelected.sort(java.util.Comparator.comparingDouble(SelectedWithDist::dist));
+            long dynamicTriCap = Math.min(MAX_COARSE_LOD_TRIANGLES,
+                Math.max(200_000L, 2_600_000L - smokeGeometry.triangleCount()));
+            long selectedTriangles = 0L;
+            for (SelectedWithDist item : orderedSelected) {
+                if ((selectedTriangles + item.tris() > dynamicTriCap
+                        || terrainLodSelected.size() >= MAX_COARSE_LOD_NODES)
+                        && !terrainLodSelected.isEmpty()) {
+                    break;
+                }
+                selectedTriangles += item.tris();
+                terrainLodSelected.add(item.id());
+                terrainLodSelectedKeys.add(item.key());
             }
             boolean selectedSetChanged = !terrainLodSelected.equals(previousSelected);
             if (selectedSetChanged) terrainLodChangeSerial++;
@@ -1680,7 +1965,8 @@ public final class RayTracingProbe {
         int submitted = 0;
         int nativeRadiusSkipped = 0;
         boolean hasFarProxy = false;
-        int submissionBudget = Math.min(budget, terrainLodScheduler.remainingCapacity());
+        int submissionBudget = (singleplayerSave && radius >= smokeGeometry.renderDistanceChunks)
+            ? 0 : Math.min(budget, terrainLodScheduler.remainingCapacity());
         List<TerrainLodCandidate> candidates = new ArrayList<>(submissionBudget);
         for (Map.Entry<Long, List<RayTracingTerrainLod.SectionInput>> entry : terrainLodInputs.entrySet()) {
             if (submissionBudget == 0) break;
@@ -1688,7 +1974,10 @@ public final class RayTracingProbe {
             if (terrainLodBlocked.contains(id) || terrainLodPending.contains(id) || terrainLodResults.containsKey(id)) continue;
             RayTracingTerrainLod.NodeKey key = terrainLodKeyFromId(id);
             double distance = distanceToNode(key, camera);
-            if (distance < radius * 16.0) {
+            // When farCacheEnabled is active, pre-build LOD proxies even inside native radius so
+            // low-render-distance chunks already have cached fake-chunk proxies when they leave
+            // the client window. Selection still keeps native chunks authoritative near the camera.
+            if (distance > farRadius * 16.0 || ((!farCacheEnabled || singleplayerSave) && distance < radius * 16.0)) {
                 nativeRadiusSkipped++;
                 continue;
             }
@@ -1711,13 +2000,17 @@ public final class RayTracingProbe {
             long fingerprint = terrainLodFingerprints.getOrDefault(id, 0L);
             RayTracingTerrainLodScheduler.NodeVersion nodeVersion = terrainLodNodeVersions.get(
                 new RayTracingTerrainLodScheduler.NodeKey(id));
-            if (nodeVersion == null) continue;
+            long nodeGen = nodeVersion != null ? nodeVersion.nodeGeneration() : 1L;
             RayTracingTerrainLodScheduler.Request request = terrainLodScheduler.request(
                 new RayTracingTerrainLodScheduler.NodeKey(id), terrainLodSourceGeneration,
-                terrainLodWindowGeneration, nodeVersion.nodeGeneration(), fingerprint,
+                terrainLodWindowGeneration, nodeGen, fingerprint,
                 candidate.key().level(), candidate.distance());
+            ClientLevel voxelLevel = capturedLevel != null ? capturedLevel : Minecraft.getInstance().level;
+            NativeVoxelLodBuilder.NodeVoxelSnapshot voxelSnapshot = nativeSceneBridge != null
+                ? NativeVoxelLodBuilder.captureNode(voxelLevel, candidate.key())
+                : null;
             terrainLodWorkerInputs.put(request.token(),
-                new TerrainLodBuildInput(candidate.key(), List.copyOf(candidate.sections())));
+                new TerrainLodBuildInput(candidate.key(), List.copyOf(candidate.sections()), voxelSnapshot));
             if (!terrainLodScheduler.submit(request)) {
                 terrainLodWorkerInputs.remove(request.token());
                 break;
@@ -1741,18 +2034,13 @@ public final class RayTracingProbe {
         List<RayTracingScene.SceneGeometry.SectionGeometry> nativeSections = new ArrayList<>();
         List<RayTracingScene.SceneGeometry.SectionGeometry> coarseSections = new ArrayList<>();
         for (RayTracingScene.SceneGeometry.SectionGeometry section : smokeGeometry.sections) {
-            if (!isOpaqueSection(section)) {
-                nativeSections.add(section);
-                continue;
-            }
             RayTracingTerrainLod.NodeKey leaf = terrainLodKey(section);
-            boolean covered = false;
+            boolean covered = selectedTerrainKeys.contains(leaf);
             RayTracingTerrainLod.NodeKey ancestor = leaf;
-            for (int level = 1; level <= maxLevel; level++) {
+            for (int level = 1; !covered && level <= maxLevel; level++) {
                 ancestor = ancestor.parent();
                 if (ancestor != null && selectedTerrainKeys.contains(ancestor)) {
                     covered = true;
-                    break;
                 }
             }
             if (!covered) nativeSections.add(section);
@@ -1771,7 +2059,7 @@ public final class RayTracingProbe {
                 // Far-cache proxies were range-checked when assembling available nodes.
                 // Captured terrain follows the same cut as CPU traversal: a square chunk
                 // window can contain corners beyond this circular far-cache radius.
-                if (key.level() == 0) continue;
+                if (key.level() == 0 && terrainLodHierarchyKeys.contains(key)) continue;
                 long nodeId = terrainLodId(key);
                 RayTracingTerrainLod.Node node = availableTerrainNodes.get(nodeId);
                 if (node == null) continue;
@@ -1851,8 +2139,15 @@ public final class RayTracingProbe {
             terrainLodCompositionPending = true;
             pendingTerrainGeometryComposition = CompletableFuture.supplyAsync(() -> {
                 long compositionStart = System.nanoTime();
+                List<RayTracingScene.SceneGeometry.SectionGeometry> finalNative =
+                    compositionGpuTraversalEnabled ? nativeSnapshot
+                        : mergeRegionsCached(nativeSnapshot, 64, 0, terrainLodMergedNativeRegions);
+                List<RayTracingScene.SceneGeometry.SectionGeometry> finalCoarse =
+                    compositionGpuTraversalEnabled ? coarseSnapshot
+                        : mergeRegionsCached(coarseSnapshot, 128,
+                            RayTracingTerrainLod.MAX_HIERARCHY_LEVEL, terrainLodMergedRegions);
                 RayTracingScene.SceneGeometry geometry = RayTracingScene.SceneGeometry.compose(
-                    nativeSnapshot, coarseSnapshot, source, composedRenderDistance, previousActive);
+                    finalNative, finalCoarse, source, composedRenderDistance, previousActive);
                 return new TerrainGeometryComposition(geometry, source, compositionSerial,
                     compositionConfig, compositionGpuTraversalEnabled, compositionFarProxyActive,
                     System.nanoTime() - compositionStart);
@@ -1860,6 +2155,65 @@ public final class RayTracingProbe {
         }
         logTerrainLodState(diagnosticFrame, radius, maxLevel, gpuTraversalEnabled,
             nativeRadiusSkipped, availableTerrainNodes, selection, hasFarProxy, submitted);
+    }
+
+    private static List<RayTracingScene.SceneGeometry.SectionGeometry> mergeRegionsCached(
+            List<RayTracingScene.SceneGeometry.SectionGeometry> sections,
+            int regionSizeBlocks,
+            int regionNodeLevel,
+            Map<RayTracingTerrainLod.NodeKey, MergedRegionEntry> cache) {
+        if (sections.size() <= 1 || regionSizeBlocks <= 0) {
+            return sections;
+        }
+        int keyScale = Math.max(1, regionSizeBlocks / (RayTracingTerrainLod.SECTION_SIZE << Math.min(regionNodeLevel, 2)));
+        Map<RayTracingTerrainLod.NodeKey, List<RayTracingScene.SceneGeometry.SectionGeometry>> buckets =
+            new LinkedHashMap<>();
+        for (RayTracingScene.SceneGeometry.SectionGeometry section : sections) {
+            int rx = Math.floorDiv(section.originX, regionSizeBlocks);
+            int ry = Math.floorDiv(section.originY, regionSizeBlocks);
+            int rz = Math.floorDiv(section.originZ, regionSizeBlocks);
+            RayTracingTerrainLod.NodeKey regionKey = new RayTracingTerrainLod.NodeKey(
+                regionNodeLevel,
+                rx * keyScale, ry * keyScale, rz * keyScale);
+            buckets.computeIfAbsent(regionKey, ignored -> new ArrayList<>()).add(section);
+        }
+        List<RayTracingScene.SceneGeometry.SectionGeometry> merged = new ArrayList<>(buckets.size());
+        Set<RayTracingTerrainLod.NodeKey> liveKeys = buckets.keySet();
+        cache.keySet().retainAll(liveKeys);
+        for (Map.Entry<RayTracingTerrainLod.NodeKey, List<RayTracingScene.SceneGeometry.SectionGeometry>> entry
+                : buckets.entrySet()) {
+            RayTracingTerrainLod.NodeKey rKey = entry.getKey();
+            List<RayTracingScene.SceneGeometry.SectionGeometry> group = entry.getValue();
+            if (group.size() == 1) {
+                cache.remove(rKey);
+                merged.add(group.get(0));
+                continue;
+            }
+            MergedRegionEntry cached = cache.get(rKey);
+            if (cached != null && sameSectionIdentities(cached.inputs(), group)) {
+                merged.add(cached.merged());
+                continue;
+            }
+            List<RayTracingScene.SceneGeometry.SectionGeometry> singleMerged =
+                RayTracingScene.SceneGeometry.SectionGeometry.mergeRegions(
+                    group, regionSizeBlocks, regionNodeLevel);
+            if (!singleMerged.isEmpty()) {
+                RayTracingScene.SceneGeometry.SectionGeometry out = singleMerged.get(0);
+                cache.put(rKey, new MergedRegionEntry(List.copyOf(group), out));
+                merged.add(out);
+            }
+        }
+        return merged;
+    }
+
+    private static boolean sameSectionIdentities(
+            List<RayTracingScene.SceneGeometry.SectionGeometry> a,
+            List<RayTracingScene.SceneGeometry.SectionGeometry> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            if (a.get(i) != b.get(i)) return false;
+        }
+        return true;
     }
 
     /**
@@ -1890,7 +2244,8 @@ public final class RayTracingProbe {
         int activeCoarse = 0;
         if (activeGeometry != null) {
             for (RayTracingScene.SceneGeometry.SectionGeometry section : activeGeometry.sections) {
-                if (section.terrainNodeKey().level() > 0) activeCoarse++;
+                RayTracingTerrainLod.NodeKey key = section.terrainNodeKey();
+                if (key.level() > 0 || !terrainLodHierarchyKeys.contains(key)) activeCoarse++;
             }
         }
         int nativeFallbacks = 0;
@@ -1928,8 +2283,23 @@ public final class RayTracingProbe {
             RayTracingTerrainLod.Node node) {
         TerrainLodCoarseGeometry cached = terrainLodCoarseGeometry.get(node.key());
         if (cached != null && cached.node() == node) return cached.geometry();
+        RayTracingTerrainLod.Node effectiveNode = node;
+        if (RayTracingClientConfig.INSTANCE.terrainLodWhiteRoughMaterial.get() && node.ready()) {
+            float[] mats = node.mesh().materialData();
+            for (int base = 0; base + 27 < mats.length; base += 28) {
+                mats[base] = 1.0F;
+                mats[base + 1] = 1.0F;
+                mats[base + 2] = 1.0F;
+                mats[base + 20] = 1.0F;
+                mats[base + 21] = 0.0F;
+                mats[base + 22] = 0.0F;
+                mats[base + 23] = 0.0F;
+            }
+            effectiveNode = RayTracingTerrainLod.Node.adoptMesh(
+                node.key(), node.mesh().rawVertices(), mats, node.mesh().fingerprint());
+        }
         RayTracingScene.SceneGeometry.SectionGeometry geometry =
-            RayTracingScene.SceneGeometry.SectionGeometry.coarse(node);
+            RayTracingScene.SceneGeometry.SectionGeometry.coarse(effectiveNode);
         if (geometry != null) terrainLodCoarseGeometry.put(node.key(), new TerrainLodCoarseGeometry(node, geometry));
         return geometry;
     }
@@ -2063,6 +2433,17 @@ public final class RayTracingProbe {
             result.gpuTraversalEnabled(), result.farProxyActive(), result.durationNanos() / 1_000_000L);
     }
 
+    private static NativeSceneBridge ensureNativeSceneBridge() {
+        if (!nativeSceneBridgeAttempted) {
+            nativeSceneBridgeAttempted = true;
+            nativeSceneBridge = NativeSceneBridge.tryCreate();
+            if (nativeSceneBridge != null) {
+                LOGGER.info("RTest initialized Rust NativeSceneBridge for parallel Binary Greedy Meshing LOD");
+            }
+        }
+        return nativeSceneBridge;
+    }
+
     private static void closeTerrainLodScheduler() {
         if (terrainLodScheduler != null) {
             terrainLodScheduler.close();
@@ -2071,8 +2452,11 @@ public final class RayTracingProbe {
         terrainLodBuilder = null;
         terrainLodAdmittedBytes = 0;
         terrainLodLastAdmissionNanos = 0;
+        terrainLodLastProxyRevision = -1L;
         terrainLodCoarseGeometry.clear();
         terrainLodFarNodes.clear();
+        terrainLodMergedRegions.clear();
+        terrainLodMergedNativeRegions.clear();
         terrainLodPending.clear();
         terrainLodResults.clear();
         terrainLodInputs.clear();
@@ -2123,6 +2507,14 @@ public final class RayTracingProbe {
         rtFailureCount = 0;
         sceneGeneration++;
         closeTerrainLodScheduler();
+        loadedWorldMesher.reset();
+        saveRegionLodLoader.reset();
+        multiplayerLodCache.reset();
+        if (nativeSceneBridge != null) {
+            nativeSceneBridge.close();
+            nativeSceneBridge = null;
+        }
+        nativeSceneBridgeAttempted = false;
         if (terrainProxyIdentity != null) {
             terrainProxyStore.clear(terrainProxyIdentity);
             terrainProxyIdentity = null;
@@ -2203,10 +2595,9 @@ public final class RayTracingProbe {
         LOGGER.warn("RTest re-enabled the required dynamic entity RT path; entity shadow NRD bypass remains active");
     }
 
-    /** Releases all render-owned state when NeoForge unloads a ClientLevel. */
-    @SubscribeEvent
-    public static void onLevelUnload(LevelEvent.Unload event) {
-        if (event.getLevel() instanceof ClientLevel) {
+    /** Releases all render-owned state when the client unloads a ClientLevel. */
+    public static void handleLevelUnload(ClientLevel level) {
+        if (level != null) {
             if (smokeTestStarted || pbrMaterials != null || captureSession != null) {
                 stopSmokeTestResources();
             } else {
@@ -2218,8 +2609,7 @@ public final class RayTracingProbe {
         }
     }
 
-    @SubscribeEvent
-    public static void onClientTick(ClientTickEvent.Post event) {
+    public static void handleClientTick() {
         Minecraft minecraft = Minecraft.getInstance();
         // F9 is a configuration screen, not an RT activation control. Handle it before
         // Vulkan/level checks so the LOD switch is reachable from menus and vanilla rendering.

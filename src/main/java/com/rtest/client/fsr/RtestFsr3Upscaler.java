@@ -98,9 +98,16 @@ public final class RtestFsr3Upscaler implements Destroyable {
     private int frameIndex;
     private long previousFrameNanos;
     private boolean resetRequested = true;
+    private RtestVulkanBuffer pendingHdrReadback;
     private boolean initialized;
     private boolean destroyed;
     private DlssReconstruction dlss;
+    private LinuxFsr4 fsr4;
+    private boolean previousFsr4;
+
+    void enableFsr4(RtestVulkanImage scene, RtestVulkanImage motion, RtestVulkanImage depth) {
+        this.fsr4 = LinuxFsr4.open(context, scene, depth, motion, resources.fsrOutput);
+    }
 
     void enableDlss(RtestUpscalerMode mode, RtestVulkanImage scene, RtestVulkanImage motion,
                     RtestVulkanImage depth, NrdDenoiser guides) {
@@ -396,8 +403,6 @@ public final class RtestFsr3Upscaler implements Destroyable {
         }
 
         writeRcasConstants(this.rcasConstants);
-        this.clearPerFrameResources(commandBuffer, reset);
-        transferToComputeBarrier(commandBuffer, this.mainConstants, this.spdConstants);
 
         int parity = token.frameIndex & 1;
         int sourceX = divideRoundUp(this.renderWidth, 8);
@@ -412,34 +417,46 @@ public final class RtestFsr3Upscaler implements Destroyable {
         int rcasY = divideRoundUp(this.displayHeight, 16);
 
         milestone.accept(19);
-        if (this.dlss != null) {
+        boolean usedFsr4 = this.fsr4 != null
+                && RtestFsrSettings.debugView() != RtestFsrDebugView.OVERVIEW
+                && this.fsr4.record(commandBuffer, jitter.forFsrDispatch(),
+                        this.qualityMode == RtestFsrQualityMode.ULTRA_PERFORMANCE, reset || !this.previousFsr4);
+        if (!usedFsr4) {
+            this.clearPerFrameResources(commandBuffer, reset || this.previousFsr4);
+            transferToComputeBarrier(commandBuffer, this.mainConstants, this.spdConstants);
+        }
+        if (usedFsr4) {
+            computeBarrier(commandBuffer);
+            for (int stage = 20; stage <= 26; stage++) milestone.accept(stage);
+        } else if (this.dlss != null) {
             this.dlss.record(commandBuffer, token);
             for (int stage = 20; stage <= 26; stage++) milestone.accept(stage);
         } else {
-        this.passes[0].record(commandBuffer, parity, sourceX, sourceY, null);
-        computeBarrier(commandBuffer);
-        milestone.accept(20);
-        this.passes[1].record(commandBuffer, parity, spdX, spdY, null);
-        computeBarrier(commandBuffer);
-        milestone.accept(21);
-        this.passes[2].record(commandBuffer, parity, spdX, spdY, null);
-        computeBarrier(commandBuffer);
-        milestone.accept(22);
-        this.passes[3].record(commandBuffer, parity, shadingX, shadingY, null);
-        computeBarrier(commandBuffer);
-        milestone.accept(23);
-        this.passes[4].record(commandBuffer, parity, sourceX, sourceY, null);
-        computeBarrier(commandBuffer);
-        milestone.accept(24);
-        this.passes[5].record(commandBuffer, parity, sourceX, sourceY, null);
-        computeBarrier(commandBuffer);
-        milestone.accept(25);
-        this.passes[6].record(commandBuffer, parity, displayX, displayY, null);
-        computeBarrier(commandBuffer);
-        milestone.accept(26);
-        this.passes[7].record(commandBuffer, parity, rcasX, rcasY, null);
-        computeBarrier(commandBuffer);
+            this.passes[0].record(commandBuffer, parity, sourceX, sourceY, null);
+            computeBarrier(commandBuffer);
+            milestone.accept(20);
+            this.passes[1].record(commandBuffer, parity, spdX, spdY, null);
+            computeBarrier(commandBuffer);
+            milestone.accept(21);
+            this.passes[2].record(commandBuffer, parity, spdX, spdY, null);
+            computeBarrier(commandBuffer);
+            milestone.accept(22);
+            this.passes[3].record(commandBuffer, parity, shadingX, shadingY, null);
+            computeBarrier(commandBuffer);
+            milestone.accept(23);
+            this.passes[4].record(commandBuffer, parity, sourceX, sourceY, null);
+            computeBarrier(commandBuffer);
+            milestone.accept(24);
+            this.passes[5].record(commandBuffer, parity, sourceX, sourceY, null);
+            computeBarrier(commandBuffer);
+            milestone.accept(25);
+            this.passes[6].record(commandBuffer, parity, displayX, displayY, null);
+            computeBarrier(commandBuffer);
+            milestone.accept(26);
+            this.passes[7].record(commandBuffer, parity, rcasX, rcasY, null);
+            computeBarrier(commandBuffer);
         }
+        token.usedFsr4 = usedFsr4;
         milestone.accept(27);
         RtestFsrDebugView debugView = RtestFsrSettings.debugView();
         if (debugView == RtestFsrDebugView.OVERVIEW) {
@@ -457,6 +474,9 @@ public final class RtestFsr3Upscaler implements Destroyable {
                         commandBuffer, 0, displayX, displayY, offlinePush);
             }
             computeBarrier(commandBuffer);
+        }
+        if (OfflineRenderController.consumeHdrCapture()) {
+            recordHdrReadback(commandBuffer);
         }
         milestone.accept(28);
         if (RayTracingClientConfig.INSTANCE.post.enabled.get() && debugView == RtestFsrDebugView.OFF && RayTracingClientConfig.INSTANCE.debugView.get() == 0) {
@@ -491,6 +511,7 @@ public final class RtestFsr3Upscaler implements Destroyable {
             throw new IllegalArgumentException("FSR frame token does not belong to this submission");
         }
         token.submitted = true;
+        this.previousFsr4 = token.usedFsr4;
         this.initialized = true;
         this.resetRequested = false;
         this.previousCamera = token.camera;
@@ -500,6 +521,130 @@ public final class RtestFsr3Upscaler implements Destroyable {
         this.previousJitter = token.jitter;
         this.previousFrameNanos = token.frameNanos;
         this.frameIndex = token.frameIndex + 1;
+        if (this.pendingHdrReadback != null) {
+            flushHdrReadback();
+        }
+    }
+
+    private void recordHdrReadback(VkCommandBuffer commandBuffer) {
+        if (this.pendingHdrReadback != null) {
+            this.pendingHdrReadback.close();
+            this.pendingHdrReadback = null;
+        }
+        long bytes = (long) this.displayWidth * this.displayHeight * 8L;
+        RtestVulkanBuffer staging = this.context.createReadbackBuffer(bytes, "RTest HDR capture");
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            org.lwjgl.vulkan.VkImageMemoryBarrier.Buffer toSrc = org.lwjgl.vulkan.VkImageMemoryBarrier.calloc(1, stack)
+                    .sType$Default()
+                    .srcAccessMask(VK12.VK_ACCESS_SHADER_WRITE_BIT | VK12.VK_ACCESS_SHADER_READ_BIT)
+                    .dstAccessMask(VK12.VK_ACCESS_TRANSFER_READ_BIT)
+                    .oldLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
+                    .newLayout(VK12.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                    .srcQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
+                    .image(this.resources.fsrOutput.image());
+            toSrc.subresourceRange().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
+            VK12.vkCmdPipelineBarrier(commandBuffer, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, toSrc);
+
+            VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
+            copy.imageSubresource().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).layerCount(1);
+            copy.imageExtent().set(this.displayWidth, this.displayHeight, 1);
+            VK12.vkCmdCopyImageToBuffer(commandBuffer, this.resources.fsrOutput.image(),
+                    VK12.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.handle(), copy);
+
+            org.lwjgl.vulkan.VkImageMemoryBarrier.Buffer toGen = org.lwjgl.vulkan.VkImageMemoryBarrier.calloc(1, stack)
+                    .sType$Default()
+                    .srcAccessMask(VK12.VK_ACCESS_TRANSFER_READ_BIT)
+                    .dstAccessMask(VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT)
+                    .oldLayout(VK12.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                    .newLayout(VK12.VK_IMAGE_LAYOUT_GENERAL)
+                    .srcQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
+                    .image(this.resources.fsrOutput.image());
+            toGen.subresourceRange().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
+            VK12.vkCmdPipelineBarrier(commandBuffer, VK12.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, null, null, toGen);
+        }
+        this.pendingHdrReadback = staging;
+    }
+
+    private void flushHdrReadback() {
+        RtestVulkanBuffer staging = this.pendingHdrReadback;
+        this.pendingHdrReadback = null;
+        try {
+            VK12.vkDeviceWaitIdle(this.context.vkDevice());
+            ByteBuffer src = org.lwjgl.system.MemoryUtil.memByteBuffer(staging.mappedAddress(),
+                    this.displayWidth * this.displayHeight * 8).order(ByteOrder.LITTLE_ENDIAN);
+            java.nio.file.Path dir = net.minecraft.client.Minecraft.getInstance().gameDirectory.toPath()
+                    .resolve("screenshots/hdr");
+            java.nio.file.Files.createDirectories(dir);
+            String stamp = java.time.LocalDateTime.now().format(
+                    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH.mm.ss"));
+            java.nio.file.Path out = dir.resolve("rtest_" + stamp + ".hdr");
+            byte[] header = ("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " + this.displayHeight
+                    + " +X " + this.displayWidth + "\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] rgbe = new byte[this.displayWidth * this.displayHeight * 4];
+            for (int y = 0; y < this.displayHeight; y++) {
+                int srcY = this.displayHeight - 1 - y;
+                for (int x = 0; x < this.displayWidth; x++) {
+                    int srcX = this.displayWidth - 1 - x;
+                    int i = srcY * this.displayWidth + srcX;
+                    int o = (y * this.displayWidth + x) * 4;
+                    float r = halfToFloat(src.getShort(i * 8));
+                    float g = halfToFloat(src.getShort(i * 8 + 2));
+                    float b = halfToFloat(src.getShort(i * 8 + 4));
+                    if (!Float.isFinite(r) || r < 0F) r = 0F;
+                    if (!Float.isFinite(g) || g < 0F) g = 0F;
+                    if (!Float.isFinite(b) || b < 0F) b = 0F;
+                    // Linear Rec.2020 -> ACES2065-1 (AP0) for DRT Bench
+                    float ar = Math.max(0F, 0.6790856F * r + 0.1577009F * g + 0.1632135F * b);
+                    float ag = Math.max(0F, 0.0460020F * r + 0.8590547F * g + 0.0949433F * b);
+                    float ab = Math.max(0F, -0.0005739F * r + 0.0284678F * g + 0.9721061F * b);
+                    float max = Math.max(ar, Math.max(ag, ab));
+                    if (max < 1e-32F) {
+                        rgbe[o] = rgbe[o + 1] = rgbe[o + 2] = rgbe[o + 3] = 0;
+                    } else {
+                        int exp = Math.getExponent(max) + 1;
+                        float mant = (float) Math.scalb(256.0, -exp);
+                        rgbe[o] = (byte) Math.min(255, Math.max(0, (int) (ar * mant)));
+                        rgbe[o + 1] = (byte) Math.min(255, Math.max(0, (int) (ag * mant)));
+                        rgbe[o + 2] = (byte) Math.min(255, Math.max(0, (int) (ab * mant)));
+                        rgbe[o + 3] = (byte) Math.min(255, Math.max(0, exp + 128));
+                    }
+                }
+            }
+            try (var os = java.nio.file.Files.newOutputStream(out)) {
+                os.write(header);
+                os.write(rgbe);
+            }
+            var mc = net.minecraft.client.Minecraft.getInstance();
+            mc.execute(() -> mc.gui.hud.setOverlayMessage(
+                    net.minecraft.network.chat.Component.literal("RTest HDR 已导出: " + out.getFileName()), false));
+        } catch (Throwable t) {
+            com.mojang.logging.LogUtils.getLogger().error("RTest HDR capture failed", t);
+        } finally {
+            staging.close();
+        }
+    }
+
+    private static float halfToFloat(short h) {
+        int bits = h & 0xffff;
+        int sign = (bits & 0x8000) << 16;
+        int exp = (bits >>> 10) & 0x1f;
+        int mant = bits & 0x03ff;
+        if (exp == 0) {
+            if (mant == 0) return Float.intBitsToFloat(sign);
+            while ((mant & 0x0400) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            exp++;
+            mant &= ~0x0400;
+        } else if (exp == 31) {
+            return Float.intBitsToFloat(sign | 0x7f800000 | (mant << 13));
+        }
+        return Float.intBitsToFloat(sign | ((exp + 112) << 23) | (mant << 13));
     }
 
     private ByteBuffer createMainConstants(
@@ -852,6 +997,7 @@ public final class RtestFsr3Upscaler implements Destroyable {
 
     @Override
     public void destroy() {
+        if (this.fsr4 != null) { this.fsr4.close(); this.fsr4 = null; }
         if (this.dlss != null) { this.dlss.close(); this.dlss = null; }
         if (this.destroyed) {
             return;
@@ -1141,6 +1287,7 @@ public final class RtestFsr3Upscaler implements Destroyable {
         private final long frameNanos;
         private boolean recorded;
         private boolean submitted;
+        private boolean usedFsr4;
 
         private FrameToken(
                 RtestFsr3Upscaler owner,
@@ -1171,6 +1318,10 @@ public final class RtestFsr3Upscaler implements Destroyable {
 
         public int frameIndex() {
             return this.frameIndex;
+        }
+
+        public float deltaSeconds() {
+            return this.deltaSeconds;
         }
 
         public RtestFsrSettings.Jitter jitter() {
@@ -1364,7 +1515,7 @@ public final class RtestFsr3Upscaler implements Destroyable {
                         SAMPLED_CLEAR_USAGE, "RTest FSR Lanczos LUT"));
                 RtestVulkanImage fsrOutput = own(owned, context.createImage2D(
                         displayWidth, displayHeight, VK12.VK_FORMAT_R16G16B16A16_SFLOAT,
-                        COMMON_IMAGE_USAGE, "RTest FSR linear HDR output"));
+                        COMMON_IMAGE_USAGE | VK12.VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "RTest FSR linear HDR output"));
                 RtestVulkanImage offlineMean = own(owned, context.createImage2D(
                         displayWidth, displayHeight, VK12.VK_FORMAT_R32G32B32A32_SFLOAT,
                         COMMON_IMAGE_USAGE, "RTest Prime offline running mean"));

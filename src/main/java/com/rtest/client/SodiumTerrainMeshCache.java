@@ -16,17 +16,46 @@ import net.minecraft.world.level.block.state.BlockState;
  * when a task is created, and only outputs accepted by Sodium may publish them.
  */
 public final class SodiumTerrainMeshCache {
+    private static final int SHARD_COUNT = 16;
+    private static final int SHARD_MASK = SHARD_COUNT - 1;
     private static final int MAX_ENTRIES = 8192;
     private static final int MAX_GENERATIONS = 8192;
     private static final long MAX_BYTES = 128L * 1024 * 1024;
+    private static final int MAX_ENTRIES_PER_SHARD = Math.max(1, MAX_ENTRIES / SHARD_COUNT);
+    private static final int MAX_GENERATIONS_PER_SHARD = Math.max(1, MAX_GENERATIONS / SHARD_COUNT);
+    private static final long MAX_BYTES_PER_SHARD = Math.max(1024L * 1024L, MAX_BYTES / SHARD_COUNT);
     public static final int MAX_SECTION_QUADS = 32768;
-    private static final Map<Long, Mesh> MESHES = new LinkedHashMap<>(256, 0.75F, true);
-    private static final Map<Long, Long> GENERATIONS = new java.util.HashMap<>();
+    private static final Shard[] SHARDS = createShards();
     private static final ThreadLocal<Build> ACTIVE = new ThreadLocal<>();
-    private static long epoch;
-    private static long cachedBytes;
-    private static long published, staleResults, evicted, invalidated, hits, misses, generationRollovers;
-    public enum Failure { QUAD_LIMIT, MESH_APPENDER, INVALID_QUAD, CAPTURE_EXCEPTION, PARTIAL_EMISSION, TOPOLOGY }
+    private static final java.util.concurrent.atomic.AtomicLong epoch =
+        new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.LongAdder published = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder staleResults = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder evicted = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder invalidated = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder hits = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder misses = new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder generationRollovers = new java.util.concurrent.atomic.LongAdder();
+
+    private static Shard[] createShards() {
+        Shard[] shards = new Shard[SHARD_COUNT];
+        for (int i = 0; i < SHARD_COUNT; i++) {
+            shards[i] = new Shard();
+        }
+        return shards;
+    }
+
+    private static Shard shardFor(long key) {
+        int hash = (int)(key ^ (key >>> 32));
+        return SHARDS[(hash ^ (hash >>> 16)) & SHARD_MASK];
+    }
+
+    private static final class Shard {
+        final Map<Long, Mesh> meshes = new LinkedHashMap<>(32, 0.75F, true);
+        final Map<Long, Long> generations = new java.util.HashMap<>();
+        long cachedBytes;
+    }
+    public enum Failure { QUAD_LIMIT, MESH_APPENDER, INVALID_QUAD, CAPTURE_EXCEPTION, PARTIAL_EMISSION, TOPOLOGY, MODEL_EMISSION_CONTEXT }
     private static final java.util.concurrent.atomic.LongAdder[] FAILURES =
         java.util.Arrays.stream(Failure.values()).map(x -> new java.util.concurrent.atomic.LongAdder())
             .toArray(java.util.concurrent.atomic.LongAdder[]::new);
@@ -35,7 +64,12 @@ public final class SodiumTerrainMeshCache {
 
     public record Token(long sectionKey, long epoch, long generation) { }
 
-    public record Quad(BlockState state, BakedQuad geometry, int color0, int color1, int color2, int color3) {
+    public record Quad(BlockState state, BakedQuad geometry, int color0, int color1, int color2, int color3,
+                       boolean modelHasAuthoredEmission) {
+        public Quad(BlockState state, BakedQuad geometry, int color0, int color1, int color2, int color3) {
+            this(state, geometry, color0, color1, color2, color3, false);
+        }
+
         int triangleColor(int a, int b, int c) {
             return averageColor(color(a), color(b), color(c));
         }
@@ -56,15 +90,18 @@ public final class SodiumTerrainMeshCache {
 
     public record Pending(Token token, Mesh mesh) { }
 
-    public static synchronized Token begin(SectionPos section) {
+    public static Token begin(SectionPos section) {
         long key = section.asLong();
-        if (!GENERATIONS.containsKey(key) && GENERATIONS.size() >= MAX_GENERATIONS) {
-            epoch++;
-            GENERATIONS.clear();
-            generationRollovers++;
+        Shard shard = shardFor(key);
+        synchronized (shard) {
+            if (!shard.generations.containsKey(key) && shard.generations.size() >= MAX_GENERATIONS_PER_SHARD) {
+                epoch.incrementAndGet();
+                shard.generations.clear();
+                generationRollovers.increment();
+            }
+            shard.generations.putIfAbsent(key, 0L);
+            return new Token(key, epoch.get(), shard.generations.get(key));
         }
-        GENERATIONS.putIfAbsent(key, 0L);
-        return new Token(key, epoch, GENERATIONS.get(key));
     }
 
     public static Build open(Token token) {
@@ -80,6 +117,8 @@ public final class SodiumTerrainMeshCache {
         private final Token token;
         private final List<Quad> quads = new ArrayList<>();
         private boolean failed;
+        private boolean modelHasAuthoredEmission;
+        private boolean modelEmissionKnown;
         private int fluidDepth;
         private long fluidVertices;
         private long submittedVertices;
@@ -87,6 +126,20 @@ public final class SodiumTerrainMeshCache {
         private Build(Token token) { this.token = token; }
 
         public boolean accepting() { return !failed; }
+
+        public void resetModelEmission() {
+            modelHasAuthoredEmission = false;
+            modelEmissionKnown = false;
+        }
+
+        public void setModelHasAuthoredEmission(boolean value) {
+            modelHasAuthoredEmission = value;
+            modelEmissionKnown = true;
+        }
+
+        public boolean modelHasAuthoredEmission() { return modelHasAuthoredEmission; }
+
+        public boolean modelEmissionKnown() { return modelEmissionKnown; }
 
         public void append(Quad quad) {
             if (failed) return;
@@ -129,73 +182,97 @@ public final class SodiumTerrainMeshCache {
         }
     }
 
-    public static synchronized boolean publish(Pending pending) {
+    public static boolean publish(Pending pending) {
         if (pending == null) return false;
         Token token = pending.token();
-        if (token.epoch() != epoch || token.generation() != GENERATIONS.getOrDefault(token.sectionKey(), 0L)) {
-            staleResults++;
-            return false;
+        Shard shard = shardFor(token.sectionKey());
+        synchronized (shard) {
+            if (token.epoch() != epoch.get()
+                || token.generation() != shard.generations.getOrDefault(token.sectionKey(), 0L)) {
+                staleResults.increment();
+                return false;
+            }
+            published.increment();
+            remove(shard, token.sectionKey());
+            Mesh mesh = pending.mesh();
+            shard.meshes.put(token.sectionKey(), mesh);
+            shard.cachedBytes += mesh.byteSize();
+            while (shard.meshes.size() > MAX_ENTRIES_PER_SHARD || shard.cachedBytes > MAX_BYTES_PER_SHARD) {
+                evicted.increment();
+                remove(shard, shard.meshes.entrySet().iterator().next().getKey());
+            }
+            return true;
         }
-        published++;
-        remove(token.sectionKey());
-        Mesh mesh = pending.mesh();
-        MESHES.put(token.sectionKey(), mesh);
-        cachedBytes += mesh.byteSize();
-        while (MESHES.size() > MAX_ENTRIES || cachedBytes > MAX_BYTES) {
-            evicted++;
-            remove(MESHES.entrySet().iterator().next().getKey());
-        }
-        return true;
     }
 
-    static synchronized Mesh get(BlockPos origin) {
-        Mesh mesh = MESHES.get(SectionPos.asLong(origin));
-        if (mesh == null) misses++; else hits++;
+    static Mesh get(BlockPos origin) {
+        long key = SectionPos.asLong(origin);
+        Shard shard = shardFor(key);
+        Mesh mesh;
+        synchronized (shard) {
+            mesh = shard.meshes.get(key);
+        }
+        if (mesh == null) misses.increment(); else hits.increment();
         return mesh;
     }
 
-    static synchronized String diagnostics() {
+    static String diagnostics() {
         StringBuilder reasons = new StringBuilder();
         for (Failure reason : Failure.values()) {
             long count = FAILURES[reason.ordinal()].sum();
             if (count > 0) reasons.append(reason).append('=').append(count).append(' ');
         }
-        return "cached=" + MESHES.size() + " estimatedMiB=" + cachedBytes / (1024 * 1024)
-            + " published=" + published + " stale=" + staleResults + " evicted=" + evicted
-            + " invalidated=" + invalidated + " hits=" + hits + " misses=" + misses
-            + " generationRollovers=" + generationRollovers + " rejected={" + reasons + "}";
+        int totalEntries = 0;
+        long totalBytes = 0L;
+        for (Shard shard : SHARDS) {
+            synchronized (shard) {
+                totalEntries += shard.meshes.size();
+                totalBytes += shard.cachedBytes;
+            }
+        }
+        return "cached=" + totalEntries + " estimatedMiB=" + totalBytes / (1024 * 1024)
+            + " published=" + published.sum() + " stale=" + staleResults.sum() + " evicted=" + evicted.sum()
+            + " invalidated=" + invalidated.sum() + " hits=" + hits.sum() + " misses=" + misses.sum()
+            + " generationRollovers=" + generationRollovers.sum() + " rejected={" + reasons + "}";
     }
 
-    public static synchronized void invalidate(BlockPos origin) {
+    public static void invalidate(BlockPos origin) {
         long key = SectionPos.asLong(origin);
-        // An unseen section cannot have an in-flight token: begin() registers every task.
-        // Avoid filling the generation table with air/unbuilt layers on chunk events.
-        if (!GENERATIONS.containsKey(key) && !MESHES.containsKey(key)) return;
-        GENERATIONS.put(key, GENERATIONS.getOrDefault(key, 0L) + 1L);
-        if (MESHES.containsKey(key)) invalidated++;
-        remove(key);
-        if (GENERATIONS.size() > MAX_GENERATIONS) {
-            epoch++;
-            GENERATIONS.clear();
-            // Epoch rejects older in-flight tasks. Unrelated published meshes remain valid.
-            generationRollovers++;
+        Shard shard = shardFor(key);
+        synchronized (shard) {
+            // An unseen section cannot have an in-flight token: begin() registers every task.
+            // Avoid filling the generation table with air/unbuilt layers on chunk events.
+            if (!shard.generations.containsKey(key) && !shard.meshes.containsKey(key)) return;
+            shard.generations.put(key, shard.generations.getOrDefault(key, 0L) + 1L);
+            if (shard.meshes.containsKey(key)) invalidated.increment();
+            remove(shard, key);
+            if (shard.generations.size() > MAX_GENERATIONS_PER_SHARD) {
+                epoch.incrementAndGet();
+                shard.generations.clear();
+                // Epoch rejects older in-flight tasks. Unrelated published meshes remain valid.
+                generationRollovers.increment();
+            }
         }
     }
 
-    static synchronized void invalidateChunk(ChunkPos chunk, int minY, int maxY) {
+    static void invalidateChunk(ChunkPos chunk, int minY, int maxY) {
         for (int y = minY; y <= maxY; y++) invalidate(new BlockPos(chunk.x() * 16, y * 16, chunk.z() * 16));
     }
 
-    public static synchronized void invalidateAll() {
-        epoch++;
-        GENERATIONS.clear();
-        MESHES.clear();
-        cachedBytes = 0;
+    public static void invalidateAll() {
+        epoch.incrementAndGet();
+        for (Shard shard : SHARDS) {
+            synchronized (shard) {
+                shard.generations.clear();
+                shard.meshes.clear();
+                shard.cachedBytes = 0L;
+            }
+        }
     }
 
-    private static void remove(long key) {
-        Mesh old = MESHES.remove(key);
-        if (old != null) cachedBytes -= old.byteSize();
+    private static void remove(Shard shard, long key) {
+        Mesh old = shard.meshes.remove(key);
+        if (old != null) shard.cachedBytes -= old.byteSize();
     }
 
     static int averageColor(int a, int b, int c) {

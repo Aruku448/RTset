@@ -97,7 +97,12 @@ public final class RayTracingPbrMaterialsTest {
         }
         require(pass, "List<RayTracingPbrMaterials.GpuUpdate> updates");
         require(pass, "this.pbrBuffer.map()");
-        require(pass, "destination.put(0, mapCount)");
+        require(pass, "RayTracingMaterialBuffer.writePbrUpdates(mapped, updates, mapCount)");
+        require(pass, "int mapCount = updates.getLast().mapIndex()");
+        require(pass, "this.pbrMapCount = initialPbrMapCount");
+        if (pass.contains("pbrMaterials.loadedMapCount()")) {
+            throw new AssertionError("PBR upload cursor must track the uploaded snapshot, not later registry appends");
+        }
         require(pass, "pbrMaterials == null");
         try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
             for (boolean atmosphere : new boolean[] {false, true}) {

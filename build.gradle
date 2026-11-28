@@ -100,6 +100,16 @@ neoForge {
 
 sourceSets.main.resources { srcDir 'src/generated/resources' }
 tasks.named('processResources') {
+    def fsr4Bundle = providers.gradleProperty('rtestFsr4Bundle')
+    if (fsr4Bundle.isPresent()) {
+        def bundleFile = file(fsr4Bundle.get())
+        if (!bundleFile.isFile()) {
+            throw new GradleException("FSR 4 bundle does not exist: ${bundleFile}")
+        }
+        from(bundleFile) {
+            rename { 'rtest-fsr4-linux-x86_64.zip' }
+        }
+    }
     from('third_party/streamline') {
         include 'license.txt', 'nvngx_dlss.license.txt', '3rd-party-licenses.md', 'LLVM-LICENSE.txt', 'sdk-lock.json'
         into 'META-INF/licenses/streamline'
@@ -271,6 +281,10 @@ def rayTracingShaderContractTest = tasks.register('rayTracingShaderContractTest'
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'com.rtest.client.RayTracingShaderContractTest'
 }
+def cloudVolumeContractTest = tasks.register('cloudVolumeContractTest', JavaExec) {
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.rtest.client.CloudVolumeContractTest'
+}
 def nativeColorManagementTest = tasks.register('nativeColorManagementTest', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'com.rtest.client.NativeColorManagementTest'
@@ -358,6 +372,7 @@ def resourceLifetimeMathTest = tasks.register('resourceLifetimeMathTest', JavaEx
 def mappedUploadMathTest = tasks.register('mappedUploadMathTest', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'com.rtest.client.MappedUploadMathTest'
+    if (project.hasProperty('upload_gpu_validation')) args '--gpu'
 }
 def materialLifetimeMathTest = tasks.register('materialLifetimeMathTest', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
@@ -424,6 +439,11 @@ def dynamicSnapshotLogThrottleTest = tasks.register('dynamicSnapshotLogThrottleT
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'com.rtest.client.DynamicSnapshotLogThrottleTest'
 }
+def nativeSceneBridgeTest = tasks.register('nativeSceneBridgeTest', JavaExec) {
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.rtest.client.NativeSceneBridgeTest'
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+}
 def rayTracingCostAuditTest = tasks.register('rayTracingCostAuditTest', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'com.rtest.client.RayTracingCostAuditTest'
@@ -436,12 +456,12 @@ tasks.named('test') {
         dynamicSnapshotLogThrottleTest
     dependsOn playerAnimationContractTest, playerBlasCommandTest, blockEntityModelContractTest,
         blockEntityRasterFallbackContractTest, entityRasterFallbackContractTest,
-        itemModelGeometryAdapterTest, rayTracingShaderContractTest, restirConditionalMathTest,
+        itemModelGeometryAdapterTest, rayTracingShaderContractTest, cloudVolumeContractTest, restirConditionalMathTest,
         nativeColorManagementTest, rayTracingPbrMaterialsTest, nrdNativeContractTest, nrdNativePlatformTest, nrdCompositeContractTest, nrdMotionContractTest, denoiserHistoryQualityTest, rayTracingRuntimeCleanupTest, sceneWindowDeltaTest,
         sceneGeometryMergeContractTest, terrainLodTest, terrainProxyStoreTest,
         terrainTraversalAbiTest, terrainTraversalShaderContractTest,
         vulkanResourceLifecycleTest, rayTracingVisibilityPolicyTest,
-        rayTracingFrameTimingContractTest, vanillaRenderControllerTest
+        rayTracingFrameTimingContractTest, vanillaRenderControllerTest, nativeSceneBridgeTest
     failOnNoDiscoveredTests = false
     dependsOn fluidContractTest, fluidContactTest, dynamicContractTest, nativeEffectsContractTest, hdrPolicyContractTest, dynamicVulkanSliceContractTest, dynamicPlaceholderContractTest, dynamicTlasInstanceContractTest
 }
@@ -560,6 +580,12 @@ tasks.register('armourersGuiLayerTest', JavaExec) {
     classpath = sourceSets.armourersPortTest.runtimeClasspath
     mainClass = 'moe.plushie.armourers_workshop.compat.client.gui.renderer.NativeGuiLayerTest'
 }
+tasks.register('armourersGuiOrderTest', JavaExec) {
+    dependsOn tasks.named('armourersPortTestClasses')
+    classpath = tasks.named('armourersGuiSubmissionTest', JavaExec).get().classpath
+    jvmArgs '--enable-native-access=ALL-UNNAMED', '--sun-misc-unsafe-memory-access=allow'
+    mainClass = 'moe.plushie.armourers_workshop.compat.client.gui.renderer.NativeGuiOrderTest'
+}
 
 tasks.register('customEntityGeometryTest', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
@@ -625,3 +651,9 @@ tasks.register('rayTracingPipelineContractTest', JavaExec) {
     mainClass = 'com.rtest.client.RayTracingPipelineContractTest'
 }
 tasks.named('test') { dependsOn 'rayTracingPipelineContractTest' }
+
+tasks.register('modelEmissionTest', JavaExec) {
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.rtest.client.ModelEmissionTest'
+}
+tasks.named('test') { dependsOn 'modelEmissionTest' }

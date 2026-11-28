@@ -1,5 +1,6 @@
 package com.rtest.mixin.sodium;
 
+import com.rtest.client.SodiumTerrainMeshCache;
 import com.rtest.compat.sodium.SodiumTerrainCapture;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.Material;
@@ -20,6 +21,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class SodiumBlockRendererMixin extends AbstractBlockRenderContext {
     // This state is inherited by BlockRenderer; shadowing it on the subclass fails at runtime.
     @Shadow @Final private ChunkVertexEncoder.Vertex[] vertices;
+
+    @Inject(method = "renderModel", at = @At("HEAD"))
+    private void rtest$resetModelEmission(CallbackInfo ci) {
+        var build = SodiumTerrainMeshCache.active();
+        if (build != null) build.resetModelEmission();
+    }
 
     @Inject(method = "bufferQuad", at = @At(value = "INVOKE", target =
         "Lnet/caffeinemc/mods/sodium/client/render/chunk/vertex/builder/ChunkMeshBufferBuilder;push([Lnet/caffeinemc/mods/sodium/client/render/chunk/vertex/format/ChunkVertexEncoder$Vertex;I)V"))

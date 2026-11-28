@@ -25,17 +25,40 @@ import com.mojang.blaze3d.vertex.VertexFormatElement;
  * The bounded LRU avoids retaining every compiled section in a large view distance.
  */
 public final class CompiledSectionMeshCache {
+    private static final int SHARD_COUNT = 16;
+    private static final int SHARD_MASK = SHARD_COUNT - 1;
     private static final int MAX_ENTRIES = 2048;
-    // Keep stale compile tokens bounded when a player explores many chunks. Clearing this table
+    // Keep stale compile tokens bounded when a player explores many chunks. Clearing a shard
     // advances the global epoch, so tokens from entries removed here can never publish again.
     private static final int MAX_GENERATIONS = 8192;
     // Entry count alone is unsafe: one compiled section can contain a large model and retain
     // several megabytes of primitive arrays. Bound the actual Java heap footprint as well.
     private static final long MAX_BYTES = 256L * 1024L * 1024L;
-    private static final Map<Long, CompiledMesh> MESHES = new LinkedHashMap<>(256, 0.75f, true);
-    private static final Map<Long, Long> GENERATIONS = new java.util.HashMap<>();
-    private static long globalGeneration;
-    private static long cachedBytes;
+    private static final int MAX_ENTRIES_PER_SHARD = Math.max(1, MAX_ENTRIES / SHARD_COUNT);
+    private static final int MAX_GENERATIONS_PER_SHARD = Math.max(1, MAX_GENERATIONS / SHARD_COUNT);
+    private static final long MAX_BYTES_PER_SHARD = Math.max(1024L * 1024L, MAX_BYTES / SHARD_COUNT);
+    private static final Shard[] SHARDS = createShards();
+    private static final java.util.concurrent.atomic.AtomicLong globalGeneration =
+        new java.util.concurrent.atomic.AtomicLong();
+
+    private static Shard[] createShards() {
+        Shard[] shards = new Shard[SHARD_COUNT];
+        for (int i = 0; i < SHARD_COUNT; i++) {
+            shards[i] = new Shard();
+        }
+        return shards;
+    }
+
+    private static Shard shardFor(long key) {
+        int hash = (int)(key ^ (key >>> 32));
+        return SHARDS[(hash ^ (hash >>> 16)) & SHARD_MASK];
+    }
+
+    private static final class Shard {
+        final Map<Long, CompiledMesh> meshes = new LinkedHashMap<>(32, 0.75f, true);
+        final Map<Long, Long> generations = new java.util.HashMap<>();
+        long cachedBytes;
+    }
 
     private CompiledSectionMeshCache() {
     }
@@ -43,8 +66,9 @@ public final class CompiledSectionMeshCache {
     /** Captures the generation that a SectionCompiler invocation is allowed to publish. */
     public static CompilationToken beginCompile(SectionPos sectionPos) {
         long key = sectionPos.asLong();
-        synchronized (CompiledSectionMeshCache.class) {
-            return new CompilationToken(key, globalGeneration, GENERATIONS.getOrDefault(key, 0L));
+        Shard shard = shardFor(key);
+        synchronized (shard) {
+            return new CompilationToken(key, globalGeneration.get(), shard.generations.getOrDefault(key, 0L));
         }
     }
 
@@ -53,35 +77,38 @@ public final class CompiledSectionMeshCache {
      */
     public static void publish(CompilationToken token, Results results) {
         CompiledMesh mesh = CompiledMesh.from(results);
-        synchronized (CompiledSectionMeshCache.class) {
-            if (token.globalGeneration != globalGeneration
-                    || token.sectionGeneration != GENERATIONS.getOrDefault(token.sectionKey, 0L)) {
+        Shard shard = shardFor(token.sectionKey);
+        synchronized (shard) {
+            if (token.globalGeneration != globalGeneration.get()
+                    || token.sectionGeneration != shard.generations.getOrDefault(token.sectionKey, 0L)) {
                 return;
             }
-            publishLocked(token.sectionKey, mesh);
+            publishLocked(shard, token.sectionKey, mesh);
         }
     }
 
     /** Retained for callers that publish an already-current result directly. */
     public static void publish(SectionPos sectionPos, Results results) {
         CompiledMesh mesh = CompiledMesh.from(results);
-        synchronized (CompiledSectionMeshCache.class) {
-            publishLocked(sectionPos.asLong(), mesh);
+        long key = sectionPos.asLong();
+        Shard shard = shardFor(key);
+        synchronized (shard) {
+            publishLocked(shard, key, mesh);
         }
     }
 
-    private static void publishLocked(long key, CompiledMesh mesh) {
-        CompiledMesh previous = MESHES.remove(key);
+    private static void publishLocked(Shard shard, long key, CompiledMesh mesh) {
+        CompiledMesh previous = shard.meshes.remove(key);
         if (previous != null) {
-            cachedBytes -= previous.byteSize();
+            shard.cachedBytes -= previous.byteSize();
         }
         if (mesh != null) {
-            MESHES.put(key, mesh);
-            cachedBytes += mesh.byteSize();
-            while (MESHES.size() > MAX_ENTRIES || cachedBytes > MAX_BYTES) {
-                var eldest = MESHES.entrySet().iterator().next();
-                cachedBytes -= eldest.getValue().byteSize();
-                MESHES.remove(eldest.getKey());
+            shard.meshes.put(key, mesh);
+            shard.cachedBytes += mesh.byteSize();
+            while (shard.meshes.size() > MAX_ENTRIES_PER_SHARD || shard.cachedBytes > MAX_BYTES_PER_SHARD) {
+                var eldest = shard.meshes.entrySet().iterator().next();
+                shard.cachedBytes -= eldest.getValue().byteSize();
+                shard.meshes.remove(eldest.getKey());
             }
         }
     }
@@ -98,46 +125,60 @@ public final class CompiledSectionMeshCache {
         }
     }
 
-    static synchronized CompiledMesh get(BlockPos origin) {
-        return MESHES.get(SectionPos.asLong(origin));
+    static CompiledMesh get(BlockPos origin) {
+        long key = SectionPos.asLong(origin);
+        Shard shard = shardFor(key);
+        synchronized (shard) {
+            return shard.meshes.get(key);
+        }
     }
 
-    static synchronized void invalidate(BlockPos origin) {
+    static void invalidate(BlockPos origin) {
         SodiumTerrainMeshCache.invalidate(origin);
         long key = SectionPos.asLong(origin);
-        advanceGeneration(key);
-        remove(key);
+        Shard shard = shardFor(key);
+        synchronized (shard) {
+            advanceGeneration(shard, key);
+            remove(shard, key);
+        }
     }
 
     /** Invalidates one chunk without throwing away compiled meshes from unrelated chunks. */
-    static synchronized void invalidateChunk(ChunkPos chunkPos, int minSectionY, int maxSectionY) {
+    static void invalidateChunk(ChunkPos chunkPos, int minSectionY, int maxSectionY) {
         SodiumTerrainMeshCache.invalidateChunk(chunkPos, minSectionY, maxSectionY);
         for (int sectionY = minSectionY; sectionY <= maxSectionY; sectionY++) {
             long key = SectionPos.asLong(chunkPos.x(), sectionY, chunkPos.z());
-            advanceGeneration(key);
-            remove(key);
+            Shard shard = shardFor(key);
+            synchronized (shard) {
+                advanceGeneration(shard, key);
+                remove(shard, key);
+            }
         }
     }
 
-    public static synchronized void invalidateAll() {
+    public static void invalidateAll() {
         SodiumTerrainMeshCache.invalidateAll();
-        globalGeneration++;
-        MESHES.clear();
-        cachedBytes = 0L;
-    }
-
-    private static void advanceGeneration(long key) {
-        GENERATIONS.put(key, GENERATIONS.getOrDefault(key, 0L) + 1L);
-        if (GENERATIONS.size() > MAX_GENERATIONS) {
-            globalGeneration++;
-            GENERATIONS.clear();
+        globalGeneration.incrementAndGet();
+        for (Shard shard : SHARDS) {
+            synchronized (shard) {
+                shard.meshes.clear();
+                shard.cachedBytes = 0L;
+            }
         }
     }
 
-    private static void remove(long key) {
-        CompiledMesh removed = MESHES.remove(key);
+    private static void advanceGeneration(Shard shard, long key) {
+        shard.generations.put(key, shard.generations.getOrDefault(key, 0L) + 1L);
+        if (shard.generations.size() > MAX_GENERATIONS_PER_SHARD) {
+            globalGeneration.incrementAndGet();
+            shard.generations.clear();
+        }
+    }
+
+    private static void remove(Shard shard, long key) {
+        CompiledMesh removed = shard.meshes.remove(key);
         if (removed != null) {
-            cachedBytes -= removed.byteSize();
+            shard.cachedBytes -= removed.byteSize();
         }
     }
 

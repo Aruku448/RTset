@@ -14,6 +14,7 @@ import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkImageCreateInfo;
 import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+import org.lwjgl.vulkan.VkSamplerCreateInfo;
 
 /** Uses Minecraft's already-created VMA allocator; it does not create a second Vulkan device. */
 final class RtestVulkanContext {
@@ -81,21 +82,67 @@ final class RtestVulkanContext {
         }
     }
 
+    RtestVulkanBuffer createReadbackBuffer(long size, String label) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
+                    .sType$Default()
+                    .size(size)
+                    .usage(VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                    .sharingMode(VK12.VK_SHARING_MODE_EXCLUSIVE);
+            VmaAllocationCreateInfo allocationInfo = VmaAllocationCreateInfo.calloc(stack)
+                    .usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_HOST)
+                    .flags(Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
+                            | Vma.VMA_ALLOCATION_CREATE_MAPPED_BIT);
+            LongBuffer bufferPointer = stack.mallocLong(1);
+            PointerBuffer allocationPointer = stack.mallocPointer(1);
+            VmaAllocationInfo mappedInfo = VmaAllocationInfo.calloc(stack);
+            check(Vma.vmaCreateBuffer(this.device.vma(), bufferInfo, allocationInfo,
+                    bufferPointer, allocationPointer, mappedInfo), "create " + label);
+            long handle = bufferPointer.get(0);
+            long allocation = allocationPointer.get(0);
+            return new RtestVulkanBuffer(this.device.vma(), allocation, handle,
+                    0L, mappedInfo.pMappedData(), size);
+        }
+    }
+
     RtestVulkanImage createImage2D(int width, int height, int format, int usage, String label) {
-        return createImage(width, height, 1, format, usage, label);
+        return createImage(VK12.VK_IMAGE_TYPE_2D, width, height, 1, 1, format, usage, label);
     }
 
     RtestVulkanImage createMipmappedImage2D(int width, int height, int mipLevels, int format,
                                             int usage, String label) {
-        return createImage(width, height, mipLevels, format, usage, label);
+        return createImage(VK12.VK_IMAGE_TYPE_2D, width, height, 1, mipLevels, format, usage, label);
     }
 
-    private RtestVulkanImage createImage(int width, int height, int mipLevels, int format,
-                                         int usage, String label) {
+    RtestVulkanImage createImage3D(int width, int height, int depth, int format, int usage, String label) {
+        return createImage(VK12.VK_IMAGE_TYPE_3D, width, height, depth, 1, format, usage, label);
+    }
+
+    /** Creates a single-sample linear sampler; callers own and destroy it. */
+    long createSampler(boolean repeat, int maxLod) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkSamplerCreateInfo info = VkSamplerCreateInfo.calloc(stack)
+                    .sType$Default()
+                    .magFilter(VK12.VK_FILTER_LINEAR)
+                    .minFilter(VK12.VK_FILTER_LINEAR)
+                    .mipmapMode(VK12.VK_SAMPLER_MIPMAP_MODE_LINEAR)
+                    .addressModeU(repeat ? VK12.VK_SAMPLER_ADDRESS_MODE_REPEAT : VK12.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                    .addressModeV(repeat ? VK12.VK_SAMPLER_ADDRESS_MODE_REPEAT : VK12.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                    .addressModeW(repeat ? VK12.VK_SAMPLER_ADDRESS_MODE_REPEAT : VK12.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                    .minLod(0.0f)
+                    .maxLod((float) maxLod);
+            LongBuffer pointer = stack.mallocLong(1);
+            check(VK12.vkCreateSampler(this.vkDevice(), info, null, pointer), "create sampler");
+            return pointer.get(0);
+        }
+    }
+
+    private RtestVulkanImage createImage(int imageType, int width, int height, int depth,
+                                         int mipLevels, int format, int usage, String label) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkImageCreateInfo imageInfo = VkImageCreateInfo.calloc(stack)
                     .sType$Default()
-                    .imageType(VK12.VK_IMAGE_TYPE_2D)
+                    .imageType(imageType)
                     .format(format)
                     .mipLevels(mipLevels)
                     .arrayLayers(1)
@@ -104,7 +151,7 @@ final class RtestVulkanContext {
                     .usage(usage)
                     .sharingMode(VK12.VK_SHARING_MODE_EXCLUSIVE)
                     .initialLayout(VK12.VK_IMAGE_LAYOUT_UNDEFINED);
-            imageInfo.extent().set(width, height, 1);
+            imageInfo.extent().set(width, height, depth);
             VmaAllocationCreateInfo allocationInfo = VmaAllocationCreateInfo.calloc(stack)
                     .usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
             LongBuffer imagePointer = stack.mallocLong(1);
@@ -118,7 +165,10 @@ final class RtestVulkanContext {
             try {
                 mipViews = new long[mipLevels];
                 VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.calloc(stack)
-                        .sType$Default().image(image).viewType(VK12.VK_IMAGE_VIEW_TYPE_2D).format(format);
+                        .sType$Default().image(image)
+                        .viewType(imageType == VK12.VK_IMAGE_TYPE_3D
+                                ? VK12.VK_IMAGE_VIEW_TYPE_3D : VK12.VK_IMAGE_VIEW_TYPE_2D)
+                        .format(format);
                 viewInfo.subresourceRange().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT)
                         .baseMipLevel(0).levelCount(mipLevels).baseArrayLayer(0).layerCount(1);
                 LongBuffer viewPointer = stack.mallocLong(1);
@@ -130,7 +180,10 @@ final class RtestVulkanContext {
                 } else {
                     for (int level = 0; level < mipLevels; level++) {
                         VkImageViewCreateInfo mipInfo = VkImageViewCreateInfo.calloc(stack)
-                                .sType$Default().image(image).viewType(VK12.VK_IMAGE_VIEW_TYPE_2D).format(format);
+                                .sType$Default().image(image)
+                                .viewType(imageType == VK12.VK_IMAGE_TYPE_3D
+                                        ? VK12.VK_IMAGE_VIEW_TYPE_3D : VK12.VK_IMAGE_VIEW_TYPE_2D)
+                                .format(format);
                         mipInfo.subresourceRange().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT)
                                 .baseMipLevel(level).levelCount(1).baseArrayLayer(0).layerCount(1);
                         viewPointer.clear();

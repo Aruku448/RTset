@@ -45,7 +45,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.FloatBuffer;
-import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -125,6 +124,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
         private NativeBuffer dynamicMotionMetadataBuffer;
         private NativeBuffer scratchBuffer;
         private final NativeBuffer outputBuffer;
+        private final NativeBuffer primaryCacheBuffer;
+        private final boolean splitPrimaryPass;
         private final NativeBuffer cameraBuffer;
         private NativeBuffer restirPreviousBuffer;
         private NativeBuffer restirCurrentBuffer;
@@ -138,7 +139,10 @@ import com.rtest.client.fsr.RtestFsrSettings;
         private long restirRevision = Long.MIN_VALUE;
         private int restirHistoryReadyMask;
         private NativeBuffer materialBuffer;
+        private NativeBuffer materialPaletteBuffer;
+        private int uploadedPaletteEntries;
         private NativeBuffer lightDataBuffer;
+        private boolean pendingGpuLightTreeBuild;
         private NativeBuffer pbrBuffer;
         // Optional compute-side terrain traversal resources. They are separate from the RT
         // descriptor set so the fixed ray shader ABI remains unchanged.
@@ -201,7 +205,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
         private final long pipeline;
         private final long[] shaderModules;
         private final int sbtStride;
-        private static final int BLAS_BUILDS_PER_FRAME = 16;
+        private static final int BLAS_BUILDS_PER_FRAME = 64;
         static boolean needsTopLevelRefresh(boolean topLevelBuilt, boolean blasRebuilt,
                                             boolean instancesChanged, boolean terrainChanged) {
             return topLevelBuilt && (blasRebuilt || instancesChanged || terrainChanged);
@@ -274,6 +278,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
         private float currentSunDirectionX;
         private float currentSunDirectionY = 1.0F;
         private float currentSunDirectionZ;
+        private float currentSunIntensity = 1.0F;
         private boolean presentedFrame;
         private boolean terrainTraversalPrimed;
         private boolean terrainHiZInitialized;
@@ -307,8 +312,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
             NativeBuffer outputBuffer,
             NativeBuffer cameraBuffer,
             NativeBuffer materialBuffer,
+            NativeBuffer materialPaletteBuffer,
+            int uploadedPaletteEntries,
             NativeBuffer lightDataBuffer,
             NativeBuffer pbrBuffer,
+            int initialPbrMapCount,
             NativeBuffer terrainNodeMetadataBuffer,
             NativeBuffer terrainBlasAddressBuffer,
             NativeBuffer terrainTraversalParamsBuffer,
@@ -349,15 +357,19 @@ import com.rtest.client.fsr.RtestFsrSettings;
             DynamicEntityGeometry.Frame dynamicFrame,
             RayTracingAtmosphere atmosphere,
             NativeBuffer atmosphereCameraBuffer,
-            boolean atmosphereRequested
+            boolean atmosphereRequested,
+            NativeBuffer primaryCacheBuffer
         ) {
             this.restirPipelineMode = RayTracingRestirShader.requestedMode();
             this.auditProfile = RayTracingCostAudit.requested();
+            this.splitPrimaryPass = this.auditProfile == RayTracingCostAudit.Profile.BASELINE
+                && Boolean.getBoolean("rtest.splitPrimaryPass");
             this.atmosphere = atmosphere;
             this.atmosphereDensitySteps = atmosphereDensitySteps();
             this.requestedAtmosphereDensitySteps = this.atmosphereDensitySteps;
             this.atmosphereCameraBuffer = atmosphereCameraBuffer;
             this.atmosphereRequested = atmosphereRequested;
+            this.primaryCacheBuffer = primaryCacheBuffer;
             this.skyboxTextureEnabled = RayTracingClientConfig.INSTANCE.skyboxTextureEnabled.get();
             this.device = device;
             this.accelerationLimits = accelerationLimits;
@@ -401,6 +413,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
             this.outputBuffer = outputBuffer;
             this.cameraBuffer = cameraBuffer;
             this.materialBuffer = materialBuffer;
+            this.materialPaletteBuffer = materialPaletteBuffer;
+            this.uploadedPaletteEntries = uploadedPaletteEntries;
             this.lightDataBuffer = lightDataBuffer;
             this.pbrBuffer = pbrBuffer;
             this.terrainNodeMetadataBuffer = terrainNodeMetadataBuffer;
@@ -420,7 +434,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 : (int)(terrainNodeMetadataBuffer.size / RayTracingTerrainTraversalAbi.NODE_METADATA_BYTES);
             this.terrainTraversalEnabled = terrainTraversalEnabled;
             this.pbrMaterials = pbrMaterials;
-            this.pbrMapCount = pbrMaterials == null ? geometry.pbrData[0] : pbrMaterials.loadedMapCount();
+            this.pbrMapCount = initialPbrMapCount;
             this.geometry = geometry;
             this.atlasImageView = atlasImageView;
             this.atlasSampler = atlasSampler;
@@ -447,12 +461,6 @@ import com.rtest.client.fsr.RtestFsrSettings;
         }
 
         private GpuLightTreeBuilder gpuLightTreeBuilder;
-
-        private void buildLightTree(NativeBuffer buffer, RayTracingLightTree.Data data) {
-            if (!data.gpuBuild()) return;
-            if (gpuLightTreeBuilder == null) gpuLightTreeBuilder = new GpuLightTreeBuilder(device);
-            gpuLightTreeBuilder.buildOrFallback(buffer, data);
-        }
 
         static final class BlasCache implements AutoCloseable {
             private final Map<SectionKey, CachedBlas> entries = new HashMap<>();
@@ -511,7 +519,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             }
 
             void trim(Set<SectionKey> active) {
-                if (entries.size() <= 2048) {
+                if (entries.size() <= 4096) {
                     return;
                 }
                 var iterator = entries.entrySet().iterator();
@@ -659,11 +667,13 @@ import com.rtest.client.fsr.RtestFsrSettings;
             NativeBuffer dynamicMotionMetadataBuffer = null;
             NativeBuffer scratchBuffer = null;
             NativeBuffer outputBuffer = null;
+            NativeBuffer primaryCacheBuffer = null;
             NativeBuffer cameraBuffer = null;
             NativeBuffer restirPreviousBuffer = null;
             NativeBuffer restirCurrentBuffer = null;
             NativeBuffer restirParamsBuffer = null;
             NativeBuffer materialBuffer = null;
+            NativeBuffer materialPaletteBuffer = null;
             NativeBuffer lightDataBuffer = null;
             GpuLightTreeBuilder lightTreeBuilder = null;
             NativeBuffer pbrBuffer = null;
@@ -690,7 +700,10 @@ import com.rtest.client.fsr.RtestFsrSettings;
             long terrainHiZPipeline = 0L;
             long terrainHiZShaderModule = 0L;
             int terrainTraversalNodeCount = 0;
-            long[] shaderModules = new long[9];
+            RayTracingCostAudit.Profile audit = RayTracingCostAudit.requested();
+            boolean splitPrimaryPass = audit == RayTracingCostAudit.Profile.BASELINE
+                && Boolean.getBoolean("rtest.splitPrimaryPass");
+            long[] shaderModules = new long[splitPrimaryPass ? 10 : 9];
             RayTracingSupport.Limits limits = RayTracingSupport.queryLimits(device);
             if (limits == null || limits.maxRayRecursionDepth() < 1) {
                 throw new IllegalStateException("Ray-tracing device must support recursion depth 1");
@@ -759,6 +772,13 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         | (RayTracingClientConfig.INSTANCE.gpuCrashDiagnostics.get() ? VK10.VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0),
                     true
                 );
+                long primaryCacheSize = Math.max(96L, Math.multiplyExact(Math.multiplyExact((long)outputWidth, (long)outputHeight), 96L));
+                primaryCacheBuffer = NativeBuffer.create(
+                    device,
+                    primaryCacheSize,
+                    VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    false
+                );
                 cameraBuffer = NativeBuffer.create(device, 304, VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
                 restirPreviousBuffer = NativeBuffer.create(device, 16, VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
                 restirCurrentBuffer = NativeBuffer.create(device, 16, VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
@@ -772,10 +792,35 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     true
                 );
                 writeMaterialBuffer(materialBuffer, geometry, dynamicSlotCapacity);
-                lightDataBuffer = uploadLightDataBuffer(device, geometry.lightTree);
+                int initialPaletteEntries = MaterialPalette.global().entryCount();
+                long initialPaletteBytes = MaterialPalette.allocationBytes(
+                    Math.max(64L * 1024L, (long)initialPaletteEntries * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES),
+                    0L);
+                materialPaletteBuffer = NativeBuffer.create(
+                    device,
+                    initialPaletteBytes,
+                    VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    true
+                );
+                if (initialPaletteEntries > 0) {
+                    try (NativeBuffer.Mapped paletteMapped = materialPaletteBuffer.map()) {
+                        paletteMapped.flushOnlyWrittenRanges();
+                        var paletteDst = paletteMapped.buffer().duplicate()
+                            .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+                        MaterialPalette.global().copyRange(0, initialPaletteEntries, paletteDst);
+                        paletteMapped.flushOnlyRange(0L,
+                            (long)initialPaletteEntries * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES);
+                    }
+                }
+                lightDataBuffer = uploadLightDataBuffer(device, geometry.lightTree, 0L);
+                boolean initialPendingGpuLightTree = false;
                 if (geometry.lightTree.gpuBuild()) {
                     lightTreeBuilder = new GpuLightTreeBuilder(device);
-                    lightTreeBuilder.buildOrFallback(lightDataBuffer, geometry.lightTree);
+                    if (lightTreeBuilder.disabled) {
+                        lightTreeBuilder.writeCpuFallback(lightDataBuffer, geometry.lightTree);
+                    } else {
+                        initialPendingGpuLightTree = true;
+                    }
                 }
 
                 int[] initialPbrData = pbrMaterials == null ? geometry.pbrData : pbrMaterials.packedData();
@@ -789,6 +834,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     true
                 );
                 try (NativeBuffer.Mapped mapped = pbrBuffer.map()) {
+                    mapped.flushOnlyRange(0, (long)initialPbrData.length * Integer.BYTES);
                     mapped.buffer().asIntBuffer().put(initialPbrData);
                 }
 
@@ -959,20 +1005,22 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     atmosphere = createOptionalAtmosphere(device, atmosphereDensitySteps());
                     if (atmosphere != null) {
                         atmosphereCameraBuffer = NativeBuffer.create(
-                            device, 16, VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+                            device, 32, VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
                     }
                 }
                 boolean physicalAtmosphere = atmosphere != null;
                 long rtShaderStart = System.nanoTime();
-                String raygenSource = physicalAtmosphere
-                    ? RayTracingShaders.RAYGEN_SHADER.replace("#version 460",
-                        "#version 460\n#define RTEST_ATMOSPHERE_LUT 1")
-                    : RayTracingShaders.RAYGEN_SHADER;
+                String raygenSource = RayTracingShaders.RAYGEN_SHADER;
+                if (physicalAtmosphere) {
+                    raygenSource = raygenSource.replace("#version 460", "#version 460\n#define RTEST_ATMOSPHERE_LUT 1");
+                }
+                if (splitPrimaryPass) {
+                    raygenSource = raygenSource.replace("#version 460", "#version 460\n#define RTEST_PRIMARY_CACHED 1");
+                }
                 raygenSource = RayTracingRestirShader.variant(raygenSource, RayTracingRestirShader.requestedMode());
-                RayTracingCostAudit.Profile audit = RayTracingCostAudit.requested();
                 raygenSource = RayTracingCostAudit.raygen(raygenSource, audit);
-                LOGGER.info("RTest ray cost audit: profile={}, forceTlasBuild={}", audit.key(),
-                    RayTracingClientConfig.INSTANCE.forceTlasBuild.get());
+                LOGGER.info("RTest ray cost audit: profile={}, splitPrimaryPass={}, forceTlasBuild={}", audit.key(),
+                    splitPrimaryPass, RayTracingClientConfig.INSTANCE.forceTlasBuild.get());
                 ShaderModule raygen = ShaderModule.create(device, raygenSource, Shaderc.shaderc_glsl_raygen_shader);
                 shaderModules[0] = raygen.handle;
                 ShaderModule miss = ShaderModule.create(device, RayTracingShaders.MISS_SHADER, Shaderc.shaderc_glsl_miss_shader);
@@ -994,6 +1042,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 shaderModules[7] = skyCdfMiss.handle;
                 ShaderModule skyCdfHit = ShaderModule.create(device, SkyImportanceShader.HIT, Shaderc.shaderc_glsl_closesthit_shader);
                 shaderModules[8] = skyCdfHit.handle;
+                if (splitPrimaryPass) {
+                    ShaderModule primaryRaygen = ShaderModule.create(
+                        device, RayTracingShaders.PRIMARY_RAYGEN_SHADER, Shaderc.shaderc_glsl_raygen_shader);
+                    shaderModules[9] = primaryRaygen.handle;
+                }
 
                 try (MemoryStack stack = MemoryStack.stackPush()) {
                     var bindings = RayTracingPipelineContract.bindings(stack, physicalAtmosphere,
@@ -1013,10 +1066,10 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(5, stack);
                     poolSizes.get(0).type(KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
                         .descriptorCount(2);
-                    poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(10);
+                    poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(12);
                     poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(physicalAtmosphere ? 3 : 2);
                     poolSizes.get(3).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                        .descriptorCount(5 + PLAYER_SKIN_DESCRIPTOR_COUNT);
+                        .descriptorCount((physicalAtmosphere ? 6 : 5) + PLAYER_SKIN_DESCRIPTOR_COUNT);
                     poolSizes.get(4).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(physicalAtmosphere ? 23 : 16);
                     VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack).sType$Default()
                         .maxSets(1).pPoolSizes(poolSizes);
@@ -1094,7 +1147,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         .sType$Default().pAccelerationStructures(stack.longs(skybox.cdfHandle()));
                     var skyCdfMetadataInfo = VkDescriptorBufferInfo.calloc(1, stack)
                         .buffer(skybox.cdfMetadataBuffer()).offset(0).range(SkyCdfGeometry.METADATA_BYTES);
-                    VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(physicalAtmosphere ? 44 : 33, stack);
+                    VkDescriptorBufferInfo.Buffer primaryCacheInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                        .buffer(primaryCacheBuffer.buffer).offset(0).range(primaryCacheBuffer.size);
+                    VkDescriptorBufferInfo.Buffer materialPaletteInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                        .buffer(materialPaletteBuffer.buffer).offset(0).range(materialPaletteBuffer.size);
+                    VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(physicalAtmosphere ? 47 : 35, stack);
                     VkDescriptorBufferInfo.Buffer restirInfos = VkDescriptorBufferInfo.calloc(3, stack);
                     restirInfos.get(0).buffer(restirPreviousBuffer.buffer).offset(0).range(restirPreviousBuffer.size);
                     restirInfos.get(1).buffer(restirCurrentBuffer.buffer).offset(0).range(restirCurrentBuffer.size);
@@ -1105,6 +1162,12 @@ import com.rtest.client.fsr.RtestFsrSettings;
                             .descriptorType(index == 2 ? VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                             .pBufferInfo(VkDescriptorBufferInfo.create(restirInfos.get(index).address(), 1));
                     }
+                    writes.get(physicalAtmosphere ? 44 : 33).sType$Default()
+                        .dstSet(descriptorSet).dstBinding(44).descriptorCount(1)
+                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(primaryCacheInfo);
+                    writes.get(physicalAtmosphere ? 46 : 34).sType$Default()
+                        .dstSet(descriptorSet).dstBinding(46).descriptorCount(1)
+                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(materialPaletteInfo);
                     writes.get(physicalAtmosphere ? 39 : 28).sType$Default().pNext(skyCdfAccelerationInfo)
                         .dstSet(descriptorSet).dstBinding(39).descriptorCount(1)
                         .descriptorType(KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
@@ -1168,7 +1231,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         VkDescriptorImageInfo.Buffer transmittanceInfo = VkDescriptorImageInfo.calloc(1, stack)
                             .imageView(atmosphere.cameraTransmittanceView()).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
                         VkDescriptorBufferInfo.Buffer atmosphereInfo = VkDescriptorBufferInfo.calloc(1, stack)
-                            .buffer(atmosphereCameraBuffer.buffer).offset(0).range(16);
+                            .buffer(atmosphereCameraBuffer.buffer).offset(0).range(32);
                         writes.get(27).sType$Default().dstSet(descriptorSet).dstBinding(27).descriptorCount(1)
                             .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo(skyInfo);
                         writes.get(28).sType$Default().dstSet(descriptorSet).dstBinding(28).descriptorCount(1)
@@ -1209,6 +1272,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                             .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo(highInfo);
                         writes.get(37).sType$Default().dstSet(descriptorSet).dstBinding(37).descriptorCount(1)
                             .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo(moonSkyInfo);
+                        VkDescriptorImageInfo.Buffer cloudShadowInfo = VkDescriptorImageInfo.calloc(1, stack)
+                            .sampler(fsr.cloudShadowSampler()).imageView(fsr.cloudShadowMapView())
+                            .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                        writes.get(45).sType$Default().dstSet(descriptorSet).dstBinding(45).descriptorCount(1)
+                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo(cloudShadowInfo);
                     }
                     VK10.vkUpdateDescriptorSets(vkDevice, writes, null);
 
@@ -1221,8 +1289,12 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     );
                     pipelineLayout = handle.get(0);
 
-                    var stages = RayTracingPipelineContract.stages(stack, shaderModules);
-                    var groups = RayTracingPipelineContract.groups(stack);
+                    var stages = splitPrimaryPass
+                        ? RayTracingPipelineContract.stagesWithPrimary(stack, shaderModules)
+                        : RayTracingPipelineContract.stages(stack, shaderModules);
+                    var groups = splitPrimaryPass
+                        ? RayTracingPipelineContract.groupsWithPrimary(stack)
+                        : RayTracingPipelineContract.groups(stack);
                     VkRayTracingPipelineCreateInfoKHR.Buffer pipelineInfo = VkRayTracingPipelineCreateInfoKHR.calloc(1, stack);
                     pipelineInfo.sType$Default().pStages(stages).pGroups(groups).maxPipelineRayRecursionDepth(1).layout(pipelineLayout);
                     long rtPipelineStart = System.nanoTime();
@@ -1261,16 +1333,17 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     int handleAlignment = limits.shaderGroupHandleAlignment();
                     int baseAlignment = limits.shaderGroupBaseAlignment();
                     int stride = alignUp(handleSize, Math.max(handleAlignment, baseAlignment));
-                    ByteBuffer shaderHandles = MemoryUtil.memAlloc(handleSize * 7);
+                    int groupCount = splitPrimaryPass ? 8 : 7;
+                    ByteBuffer shaderHandles = MemoryUtil.memAlloc(handleSize * groupCount);
                     try {
                         VulkanUtils.crashIfFailure(
                             device,
-                            KHRRayTracingPipeline.vkGetRayTracingShaderGroupHandlesKHR(vkDevice, pipeline, 0, 7, shaderHandles),
+                            KHRRayTracingPipeline.vkGetRayTracingShaderGroupHandlesKHR(vkDevice, pipeline, 0, groupCount, shaderHandles),
                             "Failed to retrieve ray-tracing shader group handles"
                         );
                         shaderBindingTable = NativeBuffer.createAligned(
                             device,
-                            (long)stride * 7L,
+                            (long)stride * groupCount,
                             KHRRayTracingPipeline.VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
                                 | VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                             true, baseAlignment
@@ -1282,7 +1355,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         LOGGER.info("RTest SBT allocation: address=0x{}, baseAlignment={}, stride={}",
                             Long.toHexString(sbtAddress), baseAlignment, stride);
                         try (NativeBuffer.Mapped mapped = shaderBindingTable.map()) {
-                            int[] sbtGroupOrder = {0, 1, 2, 5, 3, 4, 6};
+                            int[] sbtGroupOrder = splitPrimaryPass
+                                ? new int[] {0, 1, 2, 5, 3, 4, 6, 7}
+                                : new int[] {0, 1, 2, 5, 3, 4, 6};
                             for (int i = 0; i < sbtGroupOrder.length; i++) {
                                 MemoryUtil.memCopy(
                                     MemoryUtil.memAddress(shaderHandles) + (long)sbtGroupOrder[i] * handleSize,
@@ -1316,8 +1391,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         outputBuffer,
                         cameraBuffer,
                         materialBuffer,
+                        materialPaletteBuffer,
+                        initialPaletteEntries,
                         lightDataBuffer,
                         pbrBuffer,
+                        initialPbrData[0],
                         terrainNodeMetadataBuffer,
                         terrainBlasAddressBuffer,
                         terrainTraversalParamsBuffer,
@@ -1358,12 +1436,14 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         dynamicFrame,
                         atmosphere,
                         atmosphereCameraBuffer,
-                        atmosphereRequested
+                        atmosphereRequested,
+                        primaryCacheBuffer
                     );
                     resources.restirPreviousBuffer = restirPreviousBuffer;
                     resources.restirCurrentBuffer = restirCurrentBuffer;
                     resources.restirParamsBuffer = restirParamsBuffer;
                     resources.gpuLightTreeBuilder = lightTreeBuilder;
+                    resources.pendingGpuLightTreeBuild = initialPendingGpuLightTree;
                     blasCache.commit(sectionBlas);
                     blasCache.trim(activeKeys);
                     encoder = null;
@@ -1405,6 +1485,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 closeDuringFailure(terrainBlasAddressBuffer, throwable);
                 closeDuringFailure(terrainNodeMetadataBuffer, throwable);
                 closeDuringFailure(lightDataBuffer, throwable);
+                closeDuringFailure(materialPaletteBuffer, throwable);
                 closeDuringFailure(materialBuffer, throwable);
                 closeDuringFailure(atmosphereCameraBuffer, throwable);
                 closeDuringFailure(atmosphere, throwable);
@@ -1412,6 +1493,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 closeDuringFailure(restirCurrentBuffer, throwable);
                 closeDuringFailure(restirParamsBuffer, throwable);
                 closeDuringFailure(cameraBuffer, throwable);
+                closeDuringFailure(primaryCacheBuffer, throwable);
                 closeDuringFailure(outputBuffer, throwable);
                 closeDuringFailure(scratchBuffer, throwable);
                 closeDuringFailure(instanceBuffer, throwable);
@@ -1736,6 +1818,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             boolean reuseMaterial = false;
             boolean reuseLightData = false;
             boolean reuseLightAllocation = false;
+            boolean nextPendingGpuLightTreeBuild = false;
             boolean reusePbr = false;
             boolean incrementalMaterialWrite = false;
             boolean dynamicMaterialRangesReset = false;
@@ -1804,8 +1887,14 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         this.topLevelBuilt = false;
                     });
                 }
-                writeInstanceBuffer(nextInstance, nextGeometry, nextBlas,
-                    this.dynamicSlotCapacity, nextTopLevelCapacity);
+                if (reuseInstance) {
+                    writeInstanceBufferIncremental(nextInstance, this.geometry, this.sectionBlas,
+                        nextGeometry, nextBlas, this.dynamicSlotCapacity, nextTopLevelCapacity,
+                        reuseTopLevel);
+                } else {
+                    writeInstanceBuffer(nextInstance, nextGeometry, nextBlas,
+                        this.dynamicSlotCapacity, nextTopLevelCapacity);
+                }
                 nextTopLevel = reuseTopLevel
                     ? this.topLevel
                     : AccelerationStructure.createTopLevel(this.device, nextInstance, nextTopLevelCapacity);
@@ -1860,33 +1949,56 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     writeMaterialBuffer(nextMaterial, nextGeometry, dynamicSlotCapacity,
                         dynamicMaterialRangesReset);
                 }
+                ensureMaterialPaletteUploaded();
                 materialNanos = System.nanoTime() - phaseStart;
                 phaseStart = System.nanoTime();
                 int[] nextLightWords = nextGeometry.lightTree.words();
                 reuseLightData = java.util.Arrays.equals(this.geometry.lightTree.words(), nextLightWords);
-                // GPU seed words are not the finished device tree. Never delta-write or
-                // rollback against a seed; build changed trees in a separate allocation.
-                reuseLightAllocation = reuseLightData || (!nextGeometry.lightTree.gpuBuild()
-                    && !this.geometry.lightTree.gpuBuild()
-                    && (long)nextLightWords.length * Integer.BYTES <= this.lightDataBuffer.size);
+                nextPendingGpuLightTreeBuild = reuseLightData
+                    ? this.pendingGpuLightTreeBuild
+                    : nextGeometry.lightTree.gpuBuild();
+                reuseLightAllocation = reuseLightData
+                    || (long)nextLightWords.length * Integer.BYTES <= this.lightDataBuffer.size;
                 if (reuseLightAllocation) {
                     nextLightData = this.lightDataBuffer;
                     if (!reuseLightData) {
-                        // Register rollback before any in-place write, including partially failed uploads.
-                        rollback.before(() -> {
-                            try (NativeBuffer.Mapped mapped = this.lightDataBuffer.map()) {
+                        if (!this.geometry.lightTree.gpuBuild() && !nextGeometry.lightTree.gpuBuild()) {
+                            // Register rollback before any in-place write, including partially failed uploads.
+                            rollback.before(() -> {
+                                try (NativeBuffer.Mapped mapped = this.lightDataBuffer.map()) {
+                                    RayTracingMaterialBuffer.writeChangedLightWords(mapped,
+                                        nextLightWords, this.geometry.lightTree.words());
+                                }
+                            });
+                            try (NativeBuffer.Mapped mapped = nextLightData.map()) {
                                 RayTracingMaterialBuffer.writeChangedLightWords(mapped,
-                                    nextLightWords, this.geometry.lightTree.words());
+                                    this.geometry.lightTree.words(), nextLightWords);
                             }
-                        });
-                        try (NativeBuffer.Mapped mapped = nextLightData.map()) {
-                            RayTracingMaterialBuffer.writeChangedLightWords(mapped,
-                                this.geometry.lightTree.words(), nextLightWords);
+                        } else {
+                            boolean prevPendingGpuLightTreeBuild = this.pendingGpuLightTreeBuild;
+                            rollback.before(() -> {
+                                this.pendingGpuLightTreeBuild = prevPendingGpuLightTreeBuild;
+                                try (NativeBuffer.Mapped mapped = this.lightDataBuffer.map()) {
+                                    RayTracingMaterialBuffer.writeLightData(mapped, this.geometry.lightTree);
+                                }
+                            });
+                            try (NativeBuffer.Mapped mapped = nextLightData.map()) {
+                                RayTracingMaterialBuffer.writeLightData(mapped, nextGeometry.lightTree);
+                            }
                         }
                     }
                 } else {
-                    nextLightData = uploadLightDataBuffer(this.device, nextGeometry.lightTree);
-                    buildLightTree(nextLightData, nextGeometry.lightTree);
+                    nextLightData = uploadLightDataBuffer(
+                        this.device, nextGeometry.lightTree, this.lightDataBuffer.size);
+                }
+                if (nextPendingGpuLightTreeBuild && !reuseLightData) {
+                    if (this.gpuLightTreeBuilder == null) {
+                        this.gpuLightTreeBuilder = new GpuLightTreeBuilder(this.device);
+                    }
+                    if (this.gpuLightTreeBuilder.disabled) {
+                        this.gpuLightTreeBuilder.writeCpuFallback(nextLightData, nextGeometry.lightTree);
+                        nextPendingGpuLightTreeBuild = false;
+                    }
                 }
                 if (this.pbrMaterials == null) {
                     int[] nextPbrData = nextGeometry.pbrData;
@@ -1980,12 +2092,15 @@ import com.rtest.client.fsr.RtestFsrSettings;
             this.scratchBuffer = nextScratch;
             this.materialBuffer = nextMaterial;
             this.lightDataBuffer = nextLightData;
+            this.pendingGpuLightTreeBuild = nextPendingGpuLightTreeBuild;
             this.pbrBuffer = nextPbr;
             this.terrainNodeMetadataBuffer = nextTerrainNodeMetadata;
             this.terrainBlasAddressBuffer = nextTerrainBlasAddresses;
             this.terrainTraversalNodeCount = nextTerrainTraversalNodeCount;
             this.terrainTraversalNodeCapacity = nextTerrainTraversalNodeCapacity;
-            this.pbrMapCount = this.pbrMaterials == null ? nextGeometry.pbrData[0] : this.pbrMaterials.loadedMapCount();
+            // Reusing dynamic PBR storage does not upload newly captured maps. Advance its
+            // cursor only in synchronizePbrMaterials(), after that batch has been flushed.
+            if (this.pbrMaterials == null) this.pbrMapCount = nextGeometry.pbrData[0];
             this.topLevel = nextTopLevel;
             if (reuseTopLevel) {
                 this.topLevel.rebindInputBuffer(nextInstance);
@@ -2160,7 +2275,149 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 this.scratchBuffer = this.dynamicInstances.scratchBuffer();
             }
             representedBlockEntities = this.dynamicInstances.representedBlockEntities();
+            ensureMaterialPaletteUploaded();
             return tlasChanged;
+        }
+
+        private void ensureMaterialPaletteUploaded() {
+            MaterialPalette palette = MaterialPalette.global();
+            int targetCount = palette.entryCount();
+            if (targetCount <= this.uploadedPaletteEntries) return;
+            long requiredBytes = Math.max(64L * 1024L,
+                (long)targetCount * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES);
+            if (requiredBytes > this.materialPaletteBuffer.size) {
+                NativeBuffer nextPalette = NativeBuffer.create(
+                    this.device,
+                    MaterialPalette.allocationBytes(requiredBytes, this.materialPaletteBuffer.size),
+                    VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    true
+                );
+                try {
+                    try (NativeBuffer.Mapped mapped = nextPalette.map()) {
+                        mapped.flushOnlyWrittenRanges();
+                        var dst = mapped.buffer().duplicate()
+                            .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+                        palette.copyRange(0, targetCount, dst);
+                        mapped.flushOnlyRange(0L,
+                            (long)targetCount * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES);
+                    }
+                    try (MemoryStack stack = MemoryStack.stackPush()) {
+                        VkDescriptorBufferInfo.Buffer paletteInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                            .buffer(nextPalette.buffer).offset(0).range(nextPalette.size);
+                        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(1, stack);
+                        writes.get(0).sType$Default().dstSet(this.descriptorSet).dstBinding(46)
+                            .descriptorCount(1).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                            .pBufferInfo(paletteInfo);
+                        VK10.vkUpdateDescriptorSets(this.vkDevice, writes, null);
+                    }
+                } catch (Throwable failure) {
+                    RtResourceRollback.attempt(failure, nextPalette::close);
+                    throw failure;
+                }
+                this.materialPaletteBuffer.close();
+                this.materialPaletteBuffer = nextPalette;
+            } else {
+                try (NativeBuffer.Mapped mapped = this.materialPaletteBuffer.map()) {
+                    mapped.flushOnlyWrittenRanges();
+                    var dst = mapped.buffer().duplicate()
+                        .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+                    palette.copyRange(this.uploadedPaletteEntries, targetCount, dst);
+                    long byteOffset = (long)this.uploadedPaletteEntries * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES;
+                    long byteLength = (long)(targetCount - this.uploadedPaletteEntries)
+                        * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES;
+                    mapped.flushOnlyRange(byteOffset, byteLength);
+                }
+            }
+            this.uploadedPaletteEntries = targetCount;
+        }
+
+        private static void writeInstanceBufferIncremental(
+            NativeBuffer buffer,
+            SceneGeometry oldGeometry,
+            List<CachedBlas> oldBlas,
+            SceneGeometry nextGeometry,
+            List<CachedBlas> nextBlas,
+            int dynamicSlotCapacity,
+            int instanceCapacity,
+            boolean reuseTopLevel
+        ) {
+            boolean sameOrigin = Double.doubleToRawLongBits(oldGeometry.originX)
+                    == Double.doubleToRawLongBits(nextGeometry.originX)
+                && Double.doubleToRawLongBits(oldGeometry.originY)
+                    == Double.doubleToRawLongBits(nextGeometry.originY)
+                && Double.doubleToRawLongBits(oldGeometry.originZ)
+                    == Double.doubleToRawLongBits(nextGeometry.originZ);
+            if (!sameOrigin || !reuseTopLevel) {
+                writeInstanceBuffer(buffer, nextGeometry, nextBlas, dynamicSlotCapacity, instanceCapacity);
+                return;
+            }
+            int minimumCapacity = nextBlas.size() + dynamicSlotCapacity;
+            if (instanceCapacity < minimumCapacity) {
+                throw new IllegalArgumentException("TLAS input capacity is smaller than its live instances");
+            }
+            try (NativeBuffer.Mapped mapped = buffer.map()) {
+                mapped.flushOnlyWrittenRanges();
+                long address = MemoryUtil.memAddress(mapped.buffer());
+                long stride = VkAccelerationStructureInstanceKHR.SIZEOF;
+                for (int i = 0; i < nextBlas.size(); i++) {
+                    SceneGeometry.SectionGeometry nextSection = nextGeometry.sections.get(i);
+                    CachedBlas nextCached = nextBlas.get(i);
+                    if (i < oldBlas.size()) {
+                        SceneGeometry.SectionGeometry oldSection = oldGeometry.sections.get(i);
+                        CachedBlas oldCached = oldBlas.get(i);
+                        if (oldCached == nextCached && oldSection == nextSection
+                                && oldGeometry.materialLayout.baseTriangle(oldSection)
+                                    == nextGeometry.materialLayout.baseTriangle(nextSection)) {
+                            continue;
+                        }
+                    }
+                    VkAccelerationStructureInstanceKHR instance = VkAccelerationStructureInstanceKHR.create(
+                        address + (long)i * stride);
+                    writeStaticSectionInstance(instance, nextGeometry, nextSection, nextCached);
+                    mapped.flushOnlyRange((long)i * stride, stride);
+                }
+                boolean tailUnchanged = oldBlas.size() == nextBlas.size()
+                    && !oldBlas.isEmpty() && !nextBlas.isEmpty()
+                    && oldBlas.get(0) == nextBlas.get(0);
+                if (!tailUnchanged) {
+                    long dummyAddress = nextBlas.get(0).bottomLevel.deviceAddress;
+                    for (int slot = 0; slot < dynamicSlotCapacity; slot++) {
+                        int index = nextBlas.size() + slot;
+                        VkAccelerationStructureInstanceKHR instance = VkAccelerationStructureInstanceKHR.create(
+                            address + (long)index * stride);
+                        writeUntracedInstance(instance, dummyAddress);
+                    }
+                    for (int slot = minimumCapacity; slot < instanceCapacity; slot++) {
+                        VkAccelerationStructureInstanceKHR instance = VkAccelerationStructureInstanceKHR.create(
+                            address + (long)slot * stride);
+                        writeUntracedInstance(instance, dummyAddress);
+                    }
+                    mapped.flushOnlyRange((long)nextBlas.size() * stride,
+                        (long)(instanceCapacity - nextBlas.size()) * stride);
+                }
+            }
+        }
+
+        private static void writeStaticSectionInstance(
+            VkAccelerationStructureInstanceKHR instance,
+            SceneGeometry geometry,
+            SceneGeometry.SectionGeometry section,
+            CachedBlas cached
+        ) {
+            instance.transform(transform -> {
+                FloatBuffer matrix = transform.matrix();
+                matrix.put(0, 1.0F).put(1, 0.0F).put(2, 0.0F)
+                    .put(3, (float)(section.originX - geometry.originX));
+                matrix.put(4, 0.0F).put(5, 1.0F).put(6, 0.0F)
+                    .put(7, (float)(section.originY - geometry.originY));
+                matrix.put(8, 0.0F).put(9, 0.0F).put(10, 1.0F)
+                    .put(11, (float)(section.originZ - geometry.originZ));
+            });
+            instance.instanceCustomIndex(geometry.materialLayout.baseTriangle(section));
+            instance.mask(DynamicTlasInstanceWriter.ALL_RAY_MASK);
+            instance.instanceShaderBindingTableRecordOffset(0);
+            instance.flags(KHRAccelerationStructure.VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR);
+            instance.accelerationStructureReference(cached.bottomLevel.deviceAddress);
         }
 
         private static void writeInstanceBuffer(
@@ -2181,20 +2438,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     CachedBlas cached = sectionBlas.get(i);
                     VkAccelerationStructureInstanceKHR instance = VkAccelerationStructureInstanceKHR.create(
                         address + (long)i * VkAccelerationStructureInstanceKHR.SIZEOF);
-                    instance.transform(transform -> {
-                        FloatBuffer matrix = transform.matrix();
-                        matrix.put(0, 1.0F).put(1, 0.0F).put(2, 0.0F)
-                            .put(3, (float)(section.originX - geometry.originX));
-                        matrix.put(4, 0.0F).put(5, 1.0F).put(6, 0.0F)
-                            .put(7, (float)(section.originY - geometry.originY));
-                        matrix.put(8, 0.0F).put(9, 0.0F).put(10, 1.0F)
-                            .put(11, (float)(section.originZ - geometry.originZ));
-                    });
-                    instance.instanceCustomIndex(geometry.materialLayout.baseTriangle(section));
-                    instance.mask(DynamicTlasInstanceWriter.ALL_RAY_MASK);
-                    instance.instanceShaderBindingTableRecordOffset(0);
-                    instance.flags(KHRAccelerationStructure.VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR);
-                    instance.accelerationStructureReference(cached.bottomLevel.deviceAddress);
+                    writeStaticSectionInstance(instance, geometry, section, cached);
                 }
                 long dummyAddress = sectionBlas.get(0).bottomLevel.deviceAddress;
                 for (int slot = 0; slot < dynamicSlotCapacity; slot++) {
@@ -2225,9 +2469,10 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 .accelerationStructureReference(dummyBlasAddress);
         }
 
-        private static NativeBuffer uploadLightDataBuffer(VulkanDevice device, RayTracingLightTree.Data data) {
+        private static NativeBuffer uploadLightDataBuffer(VulkanDevice device, RayTracingLightTree.Data data,
+                                                          long previousSize) {
             NativeBuffer buffer = NativeBuffer.create(device,
-                RayTracingMaterialBuffer.allocationBytes((long)data.words().length * Integer.BYTES, 0),
+                RayTracingMaterialBuffer.allocationBytes((long)data.words().length * Integer.BYTES, previousSize),
                 VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
             try {
                 try (NativeBuffer.Mapped mapped = buffer.map()) {
@@ -2430,6 +2675,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 float sunAngle = synchronizedSunAngle;
                 float rain = environment.rain();
                 float thunder = environment.thunder();
+                this.fsr.setWeather(rain, thunder);
                 float sunAzimuth = (float)Math.toRadians(
                     RayTracingClientConfig.INSTANCE.sunAzimuthOffset.get().floatValue());
                 float sunHeight = (float)Math.cos(sunAngle);
@@ -2462,7 +2708,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 buffer.putFloat(12, moonDirectionX);
                 buffer.putFloat(16, forward.x()).putFloat(20, forward.y()).putFloat(24, forward.z()).putFloat(28, (float)Math.toRadians(sunAngularRadiusDegrees));
                 buffer.putFloat(32, -left.x()).putFloat(36, -left.y()).putFloat(40, -left.z()).putFloat(44, sunShadowSamples);
-                buffer.putFloat(48, up.x()).putFloat(52, up.y()).putFloat(56, up.z()).putFloat(60, 0.0F);
+                buffer.putFloat(48, up.x()).putFloat(52, up.y()).putFloat(56, up.z())
+                    .putFloat(60, OfflineRenderController.active() ? 8 : RayTracingClientConfig.INSTANCE.giSamplingEighths.get());
                 buffer.putFloat(64, tanHalfFov).putFloat(68, aspect)
                     // parameters.z carries the RT diagnostic view selector; it is never used to
                     // scale physical path throughput.
@@ -2482,6 +2729,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     .putFloat(84, this.currentSunDirectionY)
                     .putFloat(88, this.currentSunDirectionZ)
                     .putFloat(92, maxTraceDistance);
+                this.currentSunIntensity = effectiveSunIntensity;
                 buffer.putFloat(96, effectiveSunIntensity)
                     .putFloat(100, RayTracingClientConfig.INSTANCE.shadowStrength.get().floatValue())
                     // settings.z carries the optional Prime-inspired aerial volume strength;
@@ -2540,11 +2788,19 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 // Daily/weather changes must not repeatedly reset NRD/FSR histories.
                 float effectiveSkyboxTextureOpacity = SkyboxOpacityCurve.resolveOpacity(
                     skyboxDaylightOpacityEnabled, skyboxTextureOpacity, skyLightLevel, level.getOverworldClockTime());
+                boolean cloudShadowActive = Boolean.TRUE.equals(RayTracingClientConfig.INSTANCE.cloudEnabled.get());
+                float cloudKh = cloudShadowActive ? 1.0F : 0.0F;
+                float cloudOriginX = (float) currentCamera.x();
+                float cloudOriginZ = (float) currentCamera.z();
                 try (NativeBuffer.Mapped mapped = this.atmosphereCameraBuffer.map()) {
                     mapped.buffer().putFloat(0, this.atmosphereEyeRadiusKm)
                         .putFloat(4, effectiveSkyboxTextureOpacity)
                         .putFloat(8, RayTracingClientConfig.INSTANCE.volumetricShadowSamples.get())
-                        .putFloat(12, level.dimensionType().hasSkyLight() ? 1.0F : 0.0F);
+                        .putFloat(12, level.dimensionType().hasSkyLight() ? 1.0F : 0.0F)
+                        .putFloat(16, cloudOriginX)
+                        .putFloat(20, cloudOriginZ)
+                        .putFloat(24, cloudKh)
+                        .putFloat(28, 2463.0F);
                 }
             }
             updateTerrainTraversalCamera(currentCamera);
@@ -2722,31 +2978,14 @@ import com.rtest.client.fsr.RtestFsrSettings;
             if (updates.isEmpty()) {
                 return;
             }
-            int mapCount = this.pbrMaterials.loadedMapCount();
+            // The append list is one synchronized snapshot. A later registry append must not
+            // become visible in the header until its payload is included in a subsequent batch.
+            int mapCount = updates.getLast().mapIndex();
             // Keep binding 5 and its descriptor range stable. Metadata and pixels are appended to
             // the same host-visible allocation; publish the map count last so shaders cannot see a
             // newly advertised slot before its metadata/pixels are visible.
             try (NativeBuffer.Mapped mapped = this.pbrBuffer.map()) {
-                IntBuffer destination = mapped.buffer().asIntBuffer();
-                for (RayTracingPbrMaterials.GpuUpdate update : updates) {
-                    int[] metadata = update.metadata();
-                    for (int index = 0; index < metadata.length; index++) {
-                        destination.put(update.metadataOffset() + index, metadata[index]);
-                    }
-                    int[] normalPixels = update.normalPixels();
-                    if (normalPixels != null) {
-                        for (int index = 0; index < normalPixels.length; index++) {
-                            destination.put(update.normalOffset() + index, normalPixels[index]);
-                        }
-                    }
-                    int[] specularPixels = update.specularPixels();
-                    if (specularPixels != null) {
-                        for (int index = 0; index < specularPixels.length; index++) {
-                            destination.put(update.specularOffset() + index, specularPixels[index]);
-                        }
-                    }
-                }
-                destination.put(0, mapCount);
+                RayTracingMaterialBuffer.writePbrUpdates(mapped, updates, mapCount);
             }
             this.pbrMapCount = mapCount;
             LOGGER.info("RTest appended {} dynamic PBR companion texture sets (duration={} ms)",
@@ -2943,6 +3182,10 @@ import com.rtest.client.fsr.RtestFsrSettings;
             uploadRestirParameters(fsrToken);
             this.fsr.setSunDirection(
                 this.currentSunDirectionX, this.currentSunDirectionY, this.currentSunDirectionZ);
+            this.fsr.setSunIntensity(this.currentSunIntensity);
+            this.fsr.setAtmosphereSky(
+                this.atmosphere != null ? this.atmosphere.skyView() : 0L,
+                this.atmosphere != null ? this.atmosphereEyeRadiusKm : 0.0F);
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 VkCommandBufferHolder holder;
                 // Minecraft owns one frame encoder and keeps its command buffer open across
@@ -3000,10 +3243,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 if (frameIndex % 120 == 0) {
                     RayTracingDynamicInstances.Stats dynamicStats = this.dynamicInstances.stats();
                     LOGGER.info(
-                        "RTest dynamic RT scheduling: frame={}, TLAS updates={}, BLAS build commands={}, deferred BLAS updates={}, material uploads={}, metadata uploads={}, BLAS build batches={}, material bytes={}",
+                        "RTest dynamic RT scheduling: frame={}, TLAS updates={}, BLAS build commands={}, deferred BLAS updates={}, material uploads={}, metadata uploads={}, BLAS build batches={}, material bytes={}, instance bytes={}, metadata bytes={}",
                         frameIndex, dynamicStats.tlasUpdates(), dynamicStats.blasBuildCommands(),
                         dynamicStats.deferredBlasUpdates(), dynamicStats.materialUploads(),
-                        dynamicStats.metadataUploads(), dynamicStats.blasBuildBatches(), dynamicStats.materialBytes());
+                        dynamicStats.metadataUploads(), dynamicStats.blasBuildBatches(), dynamicStats.materialBytes(),
+                        dynamicStats.instanceBytes(), dynamicStats.metadataBytes());
                 }
                 rendered = true;
                 return this.lastCenterPixel;
@@ -3698,6 +3942,21 @@ import com.rtest.client.fsr.RtestFsrSettings;
 
             writeGpuTimestamp(commandBuffer, 13, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
+            if (this.pendingGpuLightTreeBuild && this.geometry.lightTree.gpuBuild()) {
+                if (this.gpuLightTreeBuilder == null) {
+                    this.gpuLightTreeBuilder = new GpuLightTreeBuilder(this.device);
+                }
+                if (this.gpuLightTreeBuilder.disabled) {
+                    this.gpuLightTreeBuilder.writeCpuFallback(this.lightDataBuffer, this.geometry.lightTree);
+                    barrier(commandBuffer, stack, VK10.VK_PIPELINE_STAGE_HOST_BIT, VK10.VK_ACCESS_HOST_WRITE_BIT,
+                        KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK10.VK_ACCESS_SHADER_READ_BIT);
+                } else {
+                    this.gpuLightTreeBuilder.record(commandBuffer, stack, this.lightDataBuffer,
+                        this.geometry.lightTree.words()[1]);
+                }
+                this.pendingGpuLightTreeBuild = false;
+            }
+
             // Previous-frame reservoirs were written by a prior RT dispatch on this queue.
             // Distinct read/write buffers also prohibit invocation races during spatial reuse.
             if (this.restirMode != 0) {
@@ -3725,6 +3984,14 @@ import com.rtest.client.fsr.RtestFsrSettings;
             VkStridedDeviceAddressRegionKHR callable = VkStridedDeviceAddressRegionKHR.calloc(stack);
             writeGpuTimestamp(commandBuffer, 14, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             writeGpuTimestamp(commandBuffer, 0, KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR);
+            if (this.splitPrimaryPass) {
+                VkStridedDeviceAddressRegionKHR raygenPrimary = VkStridedDeviceAddressRegionKHR.calloc(stack)
+                    .deviceAddress(sbtAddress + 7L * sbtStride).stride(sbtStride).size(sbtStride);
+                KHRRayTracingPipeline.vkCmdTraceRaysKHR(commandBuffer, raygenPrimary, miss, hit, callable, outputWidth, outputHeight, 1);
+                barrier(commandBuffer, stack,
+                    KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                    KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK10.VK_ACCESS_SHADER_READ_BIT);
+            }
             KHRRayTracingPipeline.vkCmdTraceRaysKHR(commandBuffer, raygen, miss, hit, callable, outputWidth, outputHeight, 1);
             diagnosticCheckpoint(frameEncoder, commandBuffer, "RT after trace");
             writeGpuTimestamp(commandBuffer, 1, KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR);
@@ -4006,6 +4273,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             }
             failure = closeAndCapture(topLevel, failure);
             failure = closeAndCapture(shaderBindingTable, failure);
+            failure = closeAndCapture(primaryCacheBuffer, failure);
             failure = closeAndCapture(outputBuffer, failure);
             failure = closeAndCapture(atmosphereCameraBuffer, failure);
             failure = closeAndCapture(atmosphere, failure);
@@ -4013,6 +4281,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             failure = closeAndCapture(restirCurrentBuffer, failure);
             failure = closeAndCapture(restirParamsBuffer, failure);
             failure = closeAndCapture(cameraBuffer, failure);
+            failure = closeAndCapture(materialPaletteBuffer, failure);
             failure = closeAndCapture(materialBuffer, failure);
             failure = closeAndCapture(gpuLightTreeBuilder, failure);
             failure = closeAndCapture(lightDataBuffer, failure);
@@ -4081,12 +4350,43 @@ import com.rtest.client.fsr.RtestFsrSettings;
             }
         }
 
+        void writeCpuFallback(NativeBuffer buffer, RayTracingLightTree.Data data) {
+            try (var mapped = buffer.map()) {
+                for (int word : data.completeOnCpu()) mapped.buffer().putInt(word);
+            }
+        }
+
+        void record(VkCommandBuffer cmd, MemoryStack stack, NativeBuffer buffer, int n) {
+            var info = VkDescriptorBufferInfo.calloc(1, stack).buffer(buffer.buffer).offset(0).range(buffer.size);
+            var write = VkWriteDescriptorSet.calloc(1, stack).sType$Default().dstSet(set).dstBinding(0)
+                .descriptorCount(1).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(info);
+            VK10.vkUpdateDescriptorSets(device.vkDevice(), write, null);
+            var barrier = VkMemoryBarrier.calloc(1, stack).sType$Default()
+                .srcAccessMask(VK10.VK_ACCESS_HOST_WRITE_BIT).dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
+            VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_HOST_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, barrier, null, null);
+            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            VK10.vkCmdBindDescriptorSets(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, stack.longs(set), null);
+            dispatch(cmd, stack, n - 1, n, false);
+            barrier.srcAccessMask(VK10.VK_ACCESS_SHADER_WRITE_BIT).dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
+            for (int first = Integer.highestOneBit(n - 1) - 1; first >= 255; first = (first - 1) / 2) {
+                VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, barrier, null, null);
+                dispatch(cmd, stack, first, Math.min(first + 1, n - 1 - first), false);
+            }
+            VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, barrier, null, null);
+            // The top 255 nodes fit in one group: 128 -> 64 -> ... -> 1.
+            dispatch(cmd, stack, 127, 128, true);
+            barrier.dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT);
+            VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, 0, barrier, null, null);
+        }
+
         void buildOrFallback(NativeBuffer buffer, RayTracingLightTree.Data data) {
             long start = System.nanoTime();
             if (!disabled) {
                 try {
-                    int dispatches = build(buffer, data.emitterCount());
-                    long hostBytes = (8L + data.words()[7] - data.words()[4]) * Integer.BYTES;
+                    int dispatches = build(buffer, data.words()[1]);
+                    long hostBytes = (8L + data.words()[7] - data.words()[4] + data.words().length - (data.words()[7] + data.words()[1])) * Integer.BYTES;
                     com.mojang.logging.LogUtils.getLogger().info("RTest GPU light tree: emitters={}, nodes={}, dispatches={}, host_upload_bytes={}, build_submit_wait_ms={}",
                         data.emitterCount(), data.words()[0], dispatches, hostBytes, (System.nanoTime()-start)/1_000_000.0);
                     return;

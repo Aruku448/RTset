@@ -28,8 +28,7 @@ public final class GpuLightTreeMathTest {
                 throw new AssertionError("small-tree CPU fallback changed ABI");
         }
         for (int n : new int[]{1024, 1025, 1537, 2047, 2048, 2049, 5003}) {
-            var section = section(n);
-            var sections = List.of(section);
+            var sections = sections(n);
             var layout = RayTracingMaterialBuffer.Layout.compact(sections);
             var seed = RayTracingLightTree.build(sections, 0, 0, 0, layout, true);
             if (!seed.gpuBuild()) throw new AssertionError("GPU seed missing");
@@ -40,7 +39,7 @@ public final class GpuLightTreeMathTest {
             RayTracingMaterialBuffer.writeLightData(upload, seed);
             int[] raw = seed.words();
             for (int i = 0; i < w.length; i++) {
-                boolean uploaded = i < 8 || (i >= raw[4] && i < raw[7]);
+                boolean uploaded = i < 8 || (i >= raw[4] && i < raw[7]) || i >= raw[7] + raw[1];
                 if (upload.buffer().getInt(i*4) != (uploaded ? raw[i] : sentinel))
                     throw new AssertionError("GPU-generated light range uploaded at word " + i);
                 if (MappedUploadMathTest.covered(upload, i*4L) != uploaded)
@@ -70,10 +69,11 @@ public final class GpuLightTreeMathTest {
             double total = 0;
             boolean[] mapped = new boolean[n];
             for (int m = 0; m < n; m++) {
-                int packed = w[w[6]+m];
-                if (packed < 0 || packed >= n || mapped[packed]) throw new AssertionError("material map permutation");
+                int matBase = w[w[5] + 2 * m];
+                int packed = w[w[5] + 2 * m + 1];
+                if (packed < 0 || packed >= n || mapped[packed]) throw new AssertionError("section lookup permutation");
                 mapped[packed] = true;
-                if (w[w[4]+16*packed+15] != m) throw new AssertionError("emitter material round trip");
+                if (w[w[4]+16*packed+12] != matBase) throw new AssertionError("section materialBase round trip");
                 int node = w[w[7]+packed];
                 if (w[w[2]+node] != (packed | Integer.MIN_VALUE)) throw new AssertionError("reverse leaf map");
                 double reverse = 1;
@@ -89,7 +89,7 @@ public final class GpuLightTreeMathTest {
             if (Math.abs(total-1) > 1e-10) throw new AssertionError("selection probabilities do not sum to one");
             var resized = seed.withMaterialMapLength(n+31);
             int[] r = resized.completeOnCpu();
-            if (!resized.gpuBuild() || !Arrays.equals(Arrays.copyOfRange(w,8,w[6]),Arrays.copyOfRange(r,8,r[6])))
+            if (!resized.gpuBuild() || !Arrays.equals(w, r))
                 throw new AssertionError("lookup growth altered GPU hierarchy");
         }
         System.out.println("GPU light-tree heap, dispatch dependencies, bounds, maps, MIS PDFs and SPIR-V passed; GPU execution not measured");
@@ -100,10 +100,9 @@ public final class GpuLightTreeMathTest {
         if (link < 0) {
             int e = w[4]+16*(link & Integer.MAX_VALUE);
             for (int a=0; a<3; a++) {
-                float p=Float.intBitsToFloat(w[e+a]), q=p+Float.intBitsToFloat(w[e+4+a]), r=p+Float.intBitsToFloat(w[e+8+a]);
-                if (f(w,node,a)!=Math.min(p,Math.min(q,r)) || f(w,node,4+a)!=Math.max(p,Math.max(q,r))) throw new AssertionError("leaf bounds");
+                if (f(w,node,a)!=Float.intBitsToFloat(w[e+a]) || f(w,node,4+a)!=Float.intBitsToFloat(w[e+4+a])) throw new AssertionError("leaf bounds");
             }
-            if (f(w,node,3)!=Float.intBitsToFloat(w[e+11])) throw new AssertionError("leaf power");
+            if (f(w,node,3)!=Float.intBitsToFloat(w[e+3])) throw new AssertionError("leaf power");
         } else {
             checkBounds(w,link); checkBounds(w,link+1);
             for (int a=0; a<3; a++) if (f(w,node,a)!=Math.min(f(w,link,a),f(w,link+1,a))
@@ -127,6 +126,20 @@ public final class GpuLightTreeMathTest {
         if(link<0) { out[link & Integer.MAX_VALUE]=p; return; }
         double a=probability(w,link,link+1);
         forwardPdf(w,link,p*a,out); forwardPdf(w,link+1,p*(1-a),out);
+    }
+    private static List<RayTracingScene.SceneGeometry.SectionGeometry> sections(int n) throws Exception {
+        Constructor<RayTracingScene.SceneGeometry.SectionGeometry> c=RayTracingScene.SceneGeometry.SectionGeometry.class
+            .getDeclaredConstructor(int.class,int.class,int.class,float[].class,float[].class);
+        c.setAccessible(true);
+        Random random=new Random(993);
+        var list = new java.util.ArrayList<RayTracingScene.SceneGeometry.SectionGeometry>(n);
+        for(int i=0;i<n;i++) {
+            float x=random.nextFloat()*1000-500,y=random.nextFloat()*100,z=random.nextFloat()*1000-500;
+            float[] v={x,y,z,x+1,y,z,x,y,z+1};
+            float[] m=new float[28];m[0]=m[1]=m[2]=1;m[5]=1;m[22]=.1F+random.nextFloat()*3;
+            list.add(c.newInstance(i * 16, 0, 0, v, m));
+        }
+        return list;
     }
     private static RayTracingScene.SceneGeometry.SectionGeometry section(int n) throws Exception {
         Constructor<RayTracingScene.SceneGeometry.SectionGeometry> c=RayTracingScene.SceneGeometry.SectionGeometry.class

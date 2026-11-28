@@ -25,7 +25,7 @@ public final class RtActivationContractTest {
             throw new AssertionError("RT preparation must repair the required dynamic geometry path");
         }
 
-        int tick = probe.indexOf("public static void onClientTick(");
+        int tick = probe.indexOf("public static void handleClientTick(");
         if (tick < 0 || !probe.substring(tick).contains(
                 "ensureDynamicGeometryPath();\n        smokeTestRequested = true;")) {
             throw new AssertionError("F8 activation must repair the required dynamic geometry path");

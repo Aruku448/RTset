@@ -429,6 +429,14 @@ final class NativeBuffer implements AutoCloseable {
                 throw new IllegalArgumentException("Mapped buffer flush range is out of bounds");
             }
             this.flushWhole = false;
+            if (!this.flushRanges.isEmpty()) {
+                long[] last = this.flushRanges.getLast();
+                long end = last[0] + last[1];
+                if (offset >= last[0] && offset <= end) {
+                    last[1] = Math.max(end, offset + length) - last[0];
+                    return;
+                }
+            }
             this.flushRanges.add(new long[] {offset, length});
         }
 
@@ -443,9 +451,9 @@ final class NativeBuffer implements AutoCloseable {
                     Vma.vmaFlushAllocation(device.vma(), allocation, 0L, VK10.VK_WHOLE_SIZE);
                 } else {
                     coalesceFlushRanges(this.flushRanges);
-                    for (long[] range : this.flushRanges) {
-                        Vma.vmaFlushAllocation(device.vma(), allocation, range[0], range[1]);
-                    }
+                    VulkanUtils.crashIfFailure(device,
+                        flushAllocationRanges(device.vma(), allocation, this.flushRanges),
+                        "Failed to flush ray-tracing buffer ranges");
                 }
             } finally {
                 Vma.vmaUnmapMemory(device.vma(), allocation);
@@ -453,9 +461,37 @@ final class NativeBuffer implements AutoCloseable {
         }
     }
 
+    /** Flush validated, disjoint intervals in bounded native batches; VMA handles atom alignment. */
+    static int flushAllocationRanges(long allocator, long allocation, List<long[]> ranges) {
+        final int batchCapacity = 128;
+        for (int first = 0; first < ranges.size(); first += batchCapacity) {
+            int count = Math.min(batchCapacity, ranges.size() - first);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                PointerBuffer allocations = stack.mallocPointer(count);
+                LongBuffer offsets = stack.mallocLong(count);
+                LongBuffer lengths = stack.mallocLong(count);
+                for (int i = 0; i < count; i++) {
+                    long[] range = ranges.get(first + i);
+                    allocations.put(i, allocation);
+                    offsets.put(i, range[0]);
+                    lengths.put(i, range[1]);
+                }
+                int result = Vma.vmaFlushAllocations(allocator, allocations, offsets, lengths);
+                if (result != VK10.VK_SUCCESS) return result;
+            }
+        }
+        return VK10.VK_SUCCESS;
+    }
+
     /** Union of validated byte intervals; preserve gaps and let VMA handle atom alignment. */
     static void coalesceFlushRanges(java.util.List<long[]> ranges) {
-        ranges.sort(java.util.Comparator.comparingLong(range -> range[0]));
+        // Most writers emit ascending rows. Preserve the O(k) sweep in that common case.
+        for (int i = 1; i < ranges.size(); i++) {
+            if (ranges.get(i - 1)[0] > ranges.get(i)[0]) {
+                ranges.sort(java.util.Comparator.comparingLong(range -> range[0]));
+                break;
+            }
+        }
         int count = 0;
         for (int index = 0; index < ranges.size(); index++) {
             long[] next = ranges.get(index);

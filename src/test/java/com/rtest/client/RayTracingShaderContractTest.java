@@ -139,15 +139,15 @@ public final class RayTracingShaderContractTest {
         reject(shader, "gl_LaunchIDEXT.xy, 0u, 0u, 0u, 0u");
         require(shader, "sampleBase.sampleIndex = floatBitsToUint(camera.random.x);");
         reject(shader, "float survivalProbability = clamp(max(max(baseColor.r, baseColor.g), baseColor.b), 0.25, 0.9);");
-        require(shader, "float betaLuminance = dot(max(throughput, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));");
+        require(shader, "float rrMetric = max(throughput.r, max(throughput.g, throughput.b)) * etaScale;");
         require(shader, "throughput *= sampled.f * sampledCosine / max(sampled.pdf, 1.0e-6);");
-        require(shader, "float survivalProbability = clamp(betaLuminance, 0.05, 0.95);");
+        require(shader, "float survivalProbability = sqrt(clamp(rrMetric, 0.0, 1.0));");
         require(shader, "if (bounce > 0) {");
         require(shader, "float probabilitySum = transmissionProbability + specularProbability + diffuseProbability;");
-        require(shader, "if (!(betaLuminance > 0.0)) survivalProbability = 0.05;");
+        require(shader, "if (!(survivalProbability > 0.0)) break;");
         require(shader, "float rouletteSample = primeSobolSample1D(");
         require(shader, "PRIME_SAMPLE_EFFECT_RUSSIAN_ROULETTE");
-        require(shader, "if (rouletteSample > survivalProbability)");
+        require(shader, "if (rouletteSample >= survivalProbability) break;");
         require(shader, "throughput /= survivalProbability;");
         require(shader, "layout(set = 0, binding = 19, std430) readonly buffer DynamicMotionMetadata");
         require(shader, "layout(location = 1) rayPayloadEXT ShadowPayload shadowPayload;");
@@ -320,7 +320,7 @@ public final class RayTracingShaderContractTest {
         reject(RayTracingShaders.RAYGEN_SHADER, "vec3 lightDirection = normalize(camera.sun.xyz);");
         // RR must be structurally after the scatter update, not merely use a renamed beta.
         int scatter = RayTracingShaders.RAYGEN_SHADER.indexOf("throughput *= sampled.f * sampledCosine");
-        int roulette = RayTracingShaders.RAYGEN_SHADER.indexOf("float betaLuminance");
+        int roulette = RayTracingShaders.RAYGEN_SHADER.indexOf("float rrMetric");
         if (scatter < 0 || roulette < scatter) {
             throw new AssertionError("Russian roulette must follow BSDF scatter");
         }

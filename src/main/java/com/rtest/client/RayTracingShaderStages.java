@@ -30,7 +30,8 @@ final class RayTracingShaderStages {
             #version 460
             #extension GL_EXT_ray_tracing : require
     """ + RayTracingShaderCommon.PLAYER_SKIN_FUNCTIONS + """
-            layout(set = 0, binding = 3, std430) readonly buffer Materials { vec4 entries[]; } materials;
+            layout(set = 0, binding = 3, std430) readonly buffer Materials { uvec4 entries[]; } materials;
+            layout(set = 0, binding = 46, std430) readonly buffer MaterialPalette { vec4 entries[]; } materialPalette;
             layout(set = 0, binding = 2, std140) uniform Camera {
                 vec4 origin;
                 vec4 forward;
@@ -96,20 +97,28 @@ final class RayTracingShaderStages {
             #define pathEmitterIndex pathPayload.emitterIndex
             void main() {
                 uint triangleIndex = uint(gl_InstanceCustomIndexEXT) + uint(gl_PrimitiveID);
-                uint materialIndex = triangleIndex * 7u;
-                vec4 tint = materials.entries[materialIndex];
-                vec3 rawGeometricNormal = materials.entries[materialIndex + 1u].xyz;
+                uint materialIndex = triangleIndex * 2u;
+                uvec4 mat0 = materials.entries[materialIndex];
+                uvec4 mat1 = materials.entries[materialIndex + 1u];
+                uint palBase = mat1.w * 5u;
+                vec4 pal0 = materialPalette.entries[palBase];
+                vec4 pal1 = materialPalette.entries[palBase + 1u];
+                vec4 pal2 = materialPalette.entries[palBase + 2u];
+                vec4 pal3 = materialPalette.entries[palBase + 3u];
+                vec4 pal4 = materialPalette.entries[palBase + 4u];
+                vec4 tint = unpackUnorm4x8(mat1.z);
+                vec3 rawGeometricNormal = pal0.xyz;
                 float geometricNormalLength2 = dot(rawGeometricNormal, rawGeometricNormal);
                 vec3 geometricNormal = geometricNormalLength2 > 1.0e-12
                     && !any(isnan(rawGeometricNormal)) && !any(isinf(rawGeometricNormal))
                     ? rawGeometricNormal * inversesqrt(geometricNormalLength2)
                     : -normalize(gl_WorldRayDirectionEXT);
                 vec3 normal = geometricNormal;
-                vec4 uv01 = materials.entries[materialIndex + 2u];
-                vec4 uv2 = materials.entries[materialIndex + 3u];
-                vec4 lighting = materials.entries[materialIndex + 4u];
-                vec4 surface = materials.entries[materialIndex + 5u];
-                vec4 optical = materials.entries[materialIndex + 6u];
+                vec4 uv01 = uintBitsToFloat(mat0);
+                vec4 uv2 = vec4(uintBitsToFloat(mat1.xy), pal1.xy);
+                vec4 lighting = vec4(pal1.zw, pal2.xy);
+                vec4 surface = vec4(pal2.zw, pal3.xy);
+                vec4 optical = vec4(pal3.zw, pal4.xy);
                 vec2 uv = uv01.xy * (1.0 - barycentrics.x - barycentrics.y)
                     + uv01.zw * barycentrics.x
                     + uv2.xy * barycentrics.y;
@@ -197,11 +206,50 @@ final class RayTracingShaderStages {
                 float transmissionSide = dot(gl_WorldRayDirectionEXT, geometricNormal) < 0.0 ? 1.0 : 2.0;
                 pathMaterial = vec4(surface.y, surface.z, materialF0,
                     // Negative opaque values carry vegetation; positive values remain dielectric sides.
-                    transmissiveMaterial ? transmissionSide : -materials.entries[materialIndex + 1u].w);
+                    transmissiveMaterial ? transmissionSide : -pal0.w);
                 // x = IOR; yzw = per-channel Beer-Lambert absorption coefficients.
                 pathOpticalLighting = vec4(optical.w, uv2.w > 1.5 ? vec3(0.0) : optical.xyz);
-                pathEmitterIndex = triangleIndex < lightData.values[5]
-                    ? uint(lightData.values[lightData.values[6] + triangleIndex]) : 0xffffffffu;
+                pathEmitterIndex = 0xffffffffu;
+                uint sectionCount = lightData.values[1];
+                if (surface.z > 0.0 && sectionCount > 0u) {
+                    uint lookupBase = lightData.values[5];
+                    uint sLo = 0u;
+                    uint sHi = sectionCount;
+                    while (sLo + 1u < sHi) {
+                        uint sMid = (sLo + sHi) >> 1u;
+                        if (lightData.values[lookupBase + sMid * 2u] <= triangleIndex) {
+                            sLo = sMid;
+                        } else {
+                            sHi = sMid;
+                        }
+                    }
+                    uint matBase = lightData.values[lookupBase + sLo * 2u];
+                    uint sectionIdx = lightData.values[lookupBase + sLo * 2u + 1u];
+                    uint sm = lightData.values[4] + sectionIdx * 16u;
+                    uint triCount = lightData.values[sm + 13u];
+                    if (triangleIndex >= matBase && triangleIndex < matBase + triCount) {
+                        uint localTri = triangleIndex - matBase;
+                        uint localBase = lightData.values[sm + 7u];
+                        uint localNodeCount = lightData.values[localBase];
+                        uint localEmitterCount = lightData.values[sm + 11u];
+                        uint sortedTriOff = localBase + 4u + localNodeCount * 10u + localEmitterCount * 17u;
+                        uint tLo = 0u;
+                        uint tHi = localEmitterCount;
+                        while (tLo < tHi) {
+                            uint tMid = (tLo + tHi) >> 1u;
+                            uint candidate = lightData.values[sortedTriOff + tMid];
+                            if (candidate == localTri) {
+                                uint packedLocal = lightData.values[sortedTriOff + localEmitterCount + tMid];
+                                pathEmitterIndex = (sectionIdx << 16u) | packedLocal;
+                                break;
+                            } else if (candidate < localTri) {
+                                tLo = tMid + 1u;
+                            } else {
+                                tHi = tMid;
+                            }
+                        }
+                    }
+                }
             }
             """;
     static final String SHADOW_MISS_SHADER = """
@@ -240,7 +288,8 @@ final class RayTracingShaderStages {
             #version 460
             #extension GL_EXT_ray_tracing : require
     """ + RayTracingShaderCommon.PLAYER_SKIN_FUNCTIONS + """
-            layout(set = 0, binding = 3, std430) readonly buffer Materials { vec4 entries[]; } materials;
+            layout(set = 0, binding = 3, std430) readonly buffer Materials { uvec4 entries[]; } materials;
+            layout(set = 0, binding = 46, std430) readonly buffer MaterialPalette { vec4 entries[]; } materialPalette;
             layout(set = 0, binding = 4) uniform sampler2D blockAtlas;
             // Primary rays only need the alpha test; their Closest Hit shader handles
             // transmission and refraction normally.
@@ -258,25 +307,30 @@ final class RayTracingShaderStages {
             hitAttributeEXT vec2 barycentrics;
             const float ALPHA_CUTOFF = 0.5;
             void main() {
-                uint materialIndex = (uint(gl_InstanceCustomIndexEXT) + uint(gl_PrimitiveID)) * 7u;
-                vec4 uv2 = materials.entries[materialIndex + 3u];
+                uint materialIndex = (uint(gl_InstanceCustomIndexEXT) + uint(gl_PrimitiveID)) * 2u;
+                uvec4 mat1 = materials.entries[materialIndex + 1u];
+                uint palBase = mat1.w * 5u;
+                vec4 pal1 = materialPalette.entries[palBase + 1u];
+                vec4 pal3 = materialPalette.entries[palBase + 3u];
+                vec4 pal4 = materialPalette.entries[palBase + 4u];
+                vec2 uv2xy = uintBitsToFloat(mat1.xy);
+                vec4 uv2 = vec4(uv2xy, pal1.xy);
+                vec4 surface = vec4(materialPalette.entries[palBase + 2u].zw, pal3.xy);
+                vec4 optical = vec4(pal3.zw, pal4.xy);
                 // Ordinary opaque/transmissive hits have no alpha coverage work here.
                 // Closest-hit owns their shading; preserve cutout point sampling below.
                 if (uv2.z <= 0.5) {
-                    vec4 surface = materials.entries[materialIndex + 5u];
                     if (uv2.w > 1.5 && surface.w > 1.0) {
-                        vec4 uv01 = materials.entries[materialIndex + 2u];
-                        vec4 optical = materials.entries[materialIndex + 6u];
+                        vec4 uv01 = uintBitsToFloat(materials.entries[materialIndex]);
                         vec2 uv = uv01.xy * (1.0 - barycentrics.x - barycentrics.y)
                             + uv01.zw * barycentrics.x + uv2.xy * barycentrics.y;
                         float alpha = samplePlayerSkin(uv, optical.x).a
-                            * materials.entries[materialIndex].a;
+                            * unpackUnorm4x8(mat1.z).a;
                         if (alpha <= 0.001) ignoreIntersectionEXT;
                     }
                     return;
                 }
-                vec4 uv01 = materials.entries[materialIndex + 2u];
-                vec4 optical = materials.entries[materialIndex + 6u];
+                vec4 uv01 = uintBitsToFloat(materials.entries[materialIndex]);
                 vec2 uv = uv01.xy * (1.0 - barycentrics.x - barycentrics.y)
                     + uv01.zw * barycentrics.x
                     + uv2.xy * barycentrics.y;
@@ -318,7 +372,8 @@ final class RayTracingShaderStages {
                 vec4 pbrSettings;
                 vec4 pbrParallaxSettings;
             } camera;
-            layout(set = 0, binding = 3, std430) readonly buffer Materials { vec4 entries[]; } materials;
+            layout(set = 0, binding = 3, std430) readonly buffer Materials { uvec4 entries[]; } materials;
+            layout(set = 0, binding = 46, std430) readonly buffer MaterialPalette { vec4 entries[]; } materialPalette;
             layout(set = 0, binding = 4) uniform sampler2D blockAtlas;
             hitAttributeEXT vec2 barycentrics;
             struct ShadowPayload {
@@ -360,10 +415,15 @@ final class RayTracingShaderStages {
                     ignoreIntersectionEXT;
                     return;
                 }
-                uint materialIndex = (uint(gl_InstanceCustomIndexEXT) + uint(gl_PrimitiveID)) * 7u;
-                vec4 uv2 = materials.entries[materialIndex + 3u];
-                vec4 surface = materials.entries[materialIndex + 5u];
-                vec4 optical = materials.entries[materialIndex + 6u];
+                uint materialIndex = (uint(gl_InstanceCustomIndexEXT) + uint(gl_PrimitiveID)) * 2u;
+                uvec4 mat1 = materials.entries[materialIndex + 1u];
+                uint palBase = mat1.w * 5u;
+                vec4 pal1 = materialPalette.entries[palBase + 1u];
+                vec4 pal3 = materialPalette.entries[palBase + 3u];
+                vec4 pal4 = materialPalette.entries[palBase + 4u];
+                vec4 uv2 = vec4(uintBitsToFloat(mat1.xy), pal1.xy);
+                vec4 surface = vec4(materialPalette.entries[palBase + 2u].zw, pal3.xy);
+                vec4 optical = vec4(pal3.zw, pal4.xy);
                 bool transmissive = surface.w > 1.0 || optical.w > 1.001;
                 if (uv2.z <= 0.5 && !transmissive) {
                     // Accept without UV reconstruction/texture reads. Shadow closest-hit zeros T.
@@ -371,8 +431,8 @@ final class RayTracingShaderStages {
                     if (uint(gl_InstanceCustomIndexEXT) >= dynamicStart) shadowDynamicOccluder = 1u;
                     return;
                 }
-                vec4 tint = materials.entries[materialIndex];
-                vec4 uv01 = materials.entries[materialIndex + 2u];
+                vec4 tint = unpackUnorm4x8(mat1.z);
+                vec4 uv01 = uintBitsToFloat(materials.entries[materialIndex]);
                 vec2 uv = uv01.xy * (1.0 - barycentrics.x - barycentrics.y)
                     + uv01.zw * barycentrics.x
                     + uv2.xy * barycentrics.y;

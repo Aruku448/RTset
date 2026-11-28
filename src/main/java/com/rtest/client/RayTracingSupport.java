@@ -61,6 +61,56 @@ public final class RayTracingSupport {
         VkPhysicalDeviceFeatures.SHADERSTORAGEIMAGEEXTENDEDFORMATS
     );
 
+    private static final String FSR4_DERIVATIVES = "VK_KHR_compute_shader_derivatives";
+    private static final String FSR4_PUSH = "VK_KHR_push_descriptor";
+    private static boolean fsr4Enabled;
+
+    public static boolean fsr4DeviceEnabled() {
+        return fsr4Enabled;
+    }
+
+    private static void addFsr4Features(Collection<String> extensions, Set<VulkanFeature> features,
+                                        VulkanPhysicalDevice physical) {
+        fsr4Enabled = false;
+        if (!com.rtest.client.fsr.LinuxFsr4.configured()
+                || !physical.hasDeviceExtension(FSR4_DERIVATIVES)
+                || !physical.hasDeviceExtension(FSR4_PUSH)) return;
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var derivatives = org.lwjgl.vulkan.VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR
+                    .calloc(stack).sType$Default();
+            var v13 = org.lwjgl.vulkan.VkPhysicalDeviceVulkan13Features.calloc(stack).sType$Default();
+            var v12 = VkPhysicalDeviceVulkan12Features.calloc(stack).sType$Default();
+            var supported = VkPhysicalDeviceFeatures2.calloc(stack).sType$Default();
+            var properties = org.lwjgl.vulkan.VkPhysicalDeviceProperties2.calloc(stack).sType$Default();
+            var floatControls = org.lwjgl.vulkan.VkPhysicalDeviceFloatControlsProperties.calloc(stack).sType$Default();
+            properties.pNext(floatControls.address());
+            VK12.vkGetPhysicalDeviceProperties2(physical.vkPhysicalDevice(), properties);
+            if (properties.properties().apiVersion() < org.lwjgl.vulkan.VK13.VK_API_VERSION_1_3
+                    || !floatControls.shaderDenormPreserveFloat16()) return;
+            supported.pNext(v12.address());
+            v12.pNext(v13.address());
+            v13.pNext(derivatives.address());
+            VK12.vkGetPhysicalDeviceFeatures2(physical.vkPhysicalDevice(), supported);
+            if (!supported.features().shaderInt16() || !v12.shaderFloat16() || !v12.shaderInt8()
+                    || !v13.shaderIntegerDotProduct() || !derivatives.computeDerivativeGroupLinear()) return;
+            extensions.add(FSR4_DERIVATIVES);
+            extensions.add(FSR4_PUSH);
+            features.add(new VulkanFeature(VulkanBackend.VK10_FEATURES_STRUCT,
+                    "shaderInt16", VkPhysicalDeviceFeatures.SHADERINT16));
+            features.add(new VulkanFeature(VulkanBackend.VK12_FEATURES_STRUCT,
+                    "shaderFloat16", VkPhysicalDeviceVulkan12Features.SHADERFLOAT16));
+            features.add(new VulkanFeature(VulkanBackend.VK12_FEATURES_STRUCT,
+                    "shaderInt8", VkPhysicalDeviceVulkan12Features.SHADERINT8));
+            features.add(new VulkanFeature(new VulkanPNextStruct(v13.sType(), v13.sizeof()),
+                    "shaderIntegerDotProduct", org.lwjgl.vulkan.VkPhysicalDeviceVulkan13Features.SHADERINTEGERDOTPRODUCT));
+            features.add(new VulkanFeature(new VulkanPNextStruct(derivatives.sType(), derivatives.sizeof()),
+                    "computeDerivativeGroupLinear",
+                    org.lwjgl.vulkan.VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR.COMPUTEDERIVATIVEGROUPLINEAR));
+            fsr4Enabled = true;
+        }
+    }
+
     private RayTracingSupport() {
     }
 
@@ -111,6 +161,7 @@ public final class RayTracingSupport {
         features.add(STORAGE_IMAGE_READ_WITHOUT_FORMAT_FEATURE);
         // The raygen motion output uses rg16f and declares StorageImageExtendedFormats.
         features.add(STORAGE_IMAGE_EXTENDED_FORMATS_FEATURE);
+        addFsr4Features(extensions, features, physicalDevice);
         NvidiaRayTracingValidation.addDeviceRequirements(extensions, features, physicalDevice);
     }
 

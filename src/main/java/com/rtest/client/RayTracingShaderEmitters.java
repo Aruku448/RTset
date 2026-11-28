@@ -21,20 +21,28 @@ final class RayTracingShaderEmitters {
                 uint emitterIndex;
                 vec2 barycentric;
             };
-            float lightNodeFloat(uint node, uint word) {
-                uint base = LIGHT_HEADER_WORDS + node * LIGHT_NODE_WORDS + word;
+            float lightNodeFloatOffset(uint nodesBase, uint node, uint word) {
+                uint base = nodesBase + node * LIGHT_NODE_WORDS + word;
                 return uintBitsToFloat(lightData.values[base]);
             }
-            float lightNodeDistanceSquared(uint node, vec3 point) {
-                vec3 minimum = vec3(lightNodeFloat(node, 0u), lightNodeFloat(node, 1u), lightNodeFloat(node, 2u));
-                vec3 maximum = vec3(lightNodeFloat(node, 4u), lightNodeFloat(node, 5u), lightNodeFloat(node, 6u));
+            float lightNodeDistanceSquaredOffset(uint nodesBase, uint node, vec3 point) {
+                vec3 minimum = vec3(
+                    lightNodeFloatOffset(nodesBase, node, 0u),
+                    lightNodeFloatOffset(nodesBase, node, 1u),
+                    lightNodeFloatOffset(nodesBase, node, 2u));
+                vec3 maximum = vec3(
+                    lightNodeFloatOffset(nodesBase, node, 4u),
+                    lightNodeFloatOffset(nodesBase, node, 5u),
+                    lightNodeFloatOffset(nodesBase, node, 6u));
                 vec3 closest = clamp(point, minimum, maximum);
                 vec3 delta = point - closest;
-                return dot(delta, delta) + lightNodeFloat(node, 7u);
+                return dot(delta, delta) + lightNodeFloatOffset(nodesBase, node, 7u);
             }
-            float lightBranchProbability(uint left, uint right, vec3 point) {
-                float leftScore = max(lightNodeFloat(left, 3u), 0.0) * lightNodeDistanceSquared(right, point);
-                float rightScore = max(lightNodeFloat(right, 3u), 0.0) * lightNodeDistanceSquared(left, point);
+            float lightBranchProbabilityOffset(uint nodesBase, uint left, uint right, vec3 point) {
+                float leftScore = max(lightNodeFloatOffset(nodesBase, left, 3u), 0.0)
+                    * lightNodeDistanceSquaredOffset(nodesBase, right, point);
+                float rightScore = max(lightNodeFloatOffset(nodesBase, right, 3u), 0.0)
+                    * lightNodeDistanceSquaredOffset(nodesBase, left, point);
                 float sum = leftScore + rightScore;
                 // Both children retain support; use this exact left probability in both directions.
                 return sum > 0.0 ? clamp(leftScore / sum, 0.000001, 0.999999) : -1.0;
@@ -102,17 +110,14 @@ final class RayTracingShaderEmitters {
                     : max(camera.pbrSettings.z, camera.pbrParallaxSettings.y);
                 return authoredEmission * max(emitterStrength, 0.0);
             }
-            uint pickLightLeaf(vec3 point, float seed, out float pdf) {
-                pdf = 1.0;
-                if (lightData.values[0] == 0u || lightData.values[1] == 0u) return LIGHT_NO_EMITTER;
+            uint walkLightSubtree(uint nodesBase, uint forwardBase, vec3 point, inout float value, inout float pdf) {
                 uint node = 0u;
-                float value = seed;
                 for (uint depth = 0u; depth < 64u; depth++) {
-                    uint childOrLeaf = lightData.values[lightData.values[2] + node];
+                    uint childOrLeaf = lightData.values[forwardBase + node];
                     if ((childOrLeaf & LIGHT_LEAF_FLAG) != 0u) return childOrLeaf & 0x7fffffffu;
                     uint left = childOrLeaf;
                     uint right = left + 1u;
-                    float leftProbability = lightBranchProbability(left, right, point);
+                    float leftProbability = lightBranchProbabilityOffset(nodesBase, left, right, point);
                     if (!(leftProbability >= 0.0)) return LIGHT_NO_EMITTER;
                     float rightProbability = 1.0 - leftProbability;
                     if (value < leftProbability) {
@@ -129,18 +134,58 @@ final class RayTracingShaderEmitters {
                 }
                 return LIGHT_NO_EMITTER;
             }
+            uint pickLightLeaf(vec3 point, float seed, out float pdf) {
+                pdf = 1.0;
+                if (lightData.values[0] == 0u || lightData.values[1] == 0u) return LIGHT_NO_EMITTER;
+                float value = seed;
+                uint sectionIdx = walkLightSubtree(LIGHT_HEADER_WORDS, lightData.values[2], point, value, pdf);
+                if (sectionIdx == LIGHT_NO_EMITTER || sectionIdx >= lightData.values[1]) return LIGHT_NO_EMITTER;
+                uint sm = lightData.values[4] + sectionIdx * 16u;
+                vec3 sOffset = vec3(
+                    uintBitsToFloat(lightData.values[sm + 8u]),
+                    uintBitsToFloat(lightData.values[sm + 9u]),
+                    uintBitsToFloat(lightData.values[sm + 10u]));
+                uint localBase = lightData.values[sm + 7u];
+                uint localNodeCount = lightData.values[localBase];
+                uint localEmitter = walkLightSubtree(
+                    localBase + 4u, localBase + 4u + localNodeCount * 8u, point - sOffset, value, pdf);
+                if (localEmitter == LIGHT_NO_EMITTER) return LIGHT_NO_EMITTER;
+                return (sectionIdx << 16u) | localEmitter;
+            }
+            bool isValidEmitterIndex(uint emitterIndex) {
+                if (emitterIndex == LIGHT_NO_EMITTER || lightData.values[1] == 0u) return false;
+                uint sectionIdx = emitterIndex >> 16u;
+                uint localEmitter = emitterIndex & 0xffffu;
+                if (sectionIdx >= lightData.values[1]) return false;
+                uint sm = lightData.values[4] + sectionIdx * 16u;
+                return localEmitter < lightData.values[sm + 11u];
+            }
+            uint emitterWordBase(uint emitterIndex) {
+                uint sectionIdx = emitterIndex >> 16u;
+                uint localEmitter = emitterIndex & 0xffffu;
+                uint sm = lightData.values[4] + sectionIdx * 16u;
+                uint localBase = lightData.values[sm + 7u];
+                uint localNodeCount = lightData.values[localBase];
+                return localBase + 4u + localNodeCount * 10u + localEmitter * LIGHT_EMITTER_WORDS;
+            }
             vec3 evaluateEmitter(uint emitterIndex, vec2 barycentric) {
-                uint base = lightData.values[4] + emitterIndex * LIGHT_EMITTER_WORDS;
-                uint materialIndex = lightData.values[base + 15u];
-                uint materialBase = materialIndex * 7u;
-                vec4 tint = materials.entries[materialBase];
-                vec4 uv01 = materials.entries[materialBase + 2u];
-                vec4 uv2 = materials.entries[materialBase + 3u];
-                vec4 lighting = materials.entries[materialBase + 4u];
-                vec4 surface = materials.entries[materialBase + 5u];
-                // The light tree stores area-normalized source radiance separately from the
-                // visible material emission. This keeps compact lantern/torch geometry as bright
-                // as a full glowstone face without clipping the directly visible surface.
+                if (!isValidEmitterIndex(emitterIndex)) return vec3(0.0);
+                uint sectionIdx = emitterIndex >> 16u;
+                uint sm = lightData.values[4] + sectionIdx * 16u;
+                uint base = emitterWordBase(emitterIndex);
+                uint materialIndex = lightData.values[sm + 12u] + lightData.values[base + 15u];
+                uint materialBase = materialIndex * 2u;
+                uvec4 mat0 = materials.entries[materialBase];
+                uvec4 mat1 = materials.entries[materialBase + 1u];
+                uint palBase = mat1.w * 5u;
+                vec4 pal1 = materialPalette.entries[palBase + 1u];
+                vec4 pal2 = materialPalette.entries[palBase + 2u];
+                vec4 pal3 = materialPalette.entries[palBase + 3u];
+                vec4 tint = unpackUnorm4x8(mat1.z);
+                vec4 uv01 = uintBitsToFloat(mat0);
+                vec4 uv2 = vec4(uintBitsToFloat(mat1.xy), pal1.xy);
+                vec4 lighting = vec4(pal1.zw, pal2.xy);
+                vec4 surface = vec4(pal2.zw, pal3.xy);
                 float emitterFallbackEmission =
                     max(uintBitsToFloat(lightData.values[base + 7u]), 0.0);
                 vec2 uv = uv01.xy * (1.0 - barycentric.x - barycentric.y)
@@ -156,25 +201,45 @@ final class RayTracingShaderEmitters {
                     emitterFallbackEmission, uint(max(lighting.w, 0.0) + 0.5), uv);
                 return max(color, vec3(0.0)) * emitterEmission;
             }
-            float emitterSelectionPdf(vec3 point, uint emitterIndex) {
-                if (emitterIndex == LIGHT_NO_EMITTER || lightData.values[1] == 0u
-                        || emitterIndex >= lightData.values[1]) return 0.0;
-                uint node = lightData.values[lightData.values[7] + emitterIndex];
+            float walkLightReverse(uint nodesBase, uint reverseBase, uint node, vec3 point) {
                 float pdf = 1.0;
                 for (uint depth = 0u; depth < 64u; depth++) {
                     if (node == 0u) return pdf;
-                    uint parent = lightData.values[lightData.values[3] + node];
+                    uint parent = lightData.values[reverseBase + node];
                     if (parent == 0xffffffffu) return 0.0;
                     uint sibling = (node & 1u) != 0u ? node + 1u : node - 1u;
                     uint left = min(node, sibling);
                     uint right = max(node, sibling);
-                    float leftProbability = lightBranchProbability(left, right, point);
+                    float leftProbability = lightBranchProbabilityOffset(nodesBase, left, right, point);
                     if (!(leftProbability >= 0.0)) return 0.0;
                     float branch = node == left ? leftProbability : 1.0 - leftProbability;
                     pdf *= branch;
                     node = parent;
                 }
                 return 0.0;
+            }
+            float emitterSelectionPdf(vec3 point, uint emitterIndex) {
+                if (emitterIndex == LIGHT_NO_EMITTER || lightData.values[1] == 0u) return 0.0;
+                uint sectionIdx = emitterIndex >> 16u;
+                uint localEmitter = emitterIndex & 0xffffu;
+                if (sectionIdx >= lightData.values[1]) return 0.0;
+                uint sm = lightData.values[4] + sectionIdx * 16u;
+                uint localEmitterCount = lightData.values[sm + 11u];
+                if (localEmitter >= localEmitterCount) return 0.0;
+                vec3 sOffset = vec3(
+                    uintBitsToFloat(lightData.values[sm + 8u]),
+                    uintBitsToFloat(lightData.values[sm + 9u]),
+                    uintBitsToFloat(lightData.values[sm + 10u]));
+                uint localBase = lightData.values[sm + 7u];
+                uint localNodeCount = lightData.values[localBase];
+                uint localLeafNode = lightData.values[
+                    localBase + 4u + localNodeCount * 10u + localEmitterCount * LIGHT_EMITTER_WORDS + localEmitter];
+                float localPdf = walkLightReverse(
+                    localBase + 4u, localBase + 4u + localNodeCount * 9u, localLeafNode, point - sOffset);
+                if (!(localPdf > 0.0)) return 0.0;
+                uint topLeafNode = lightData.values[lightData.values[7] + sectionIdx];
+                float topPdf = walkLightReverse(LIGHT_HEADER_WORDS, lightData.values[3], topLeafNode, point);
+                return localPdf * topPdf;
             }
             """, """
             AreaLightSample sampleAreaLightAtIndex(vec3 surfacePosition, uint emitterIndex,
@@ -188,12 +253,30 @@ final class RayTracingShaderEmitters {
                 result.emitterIndex = LIGHT_NO_EMITTER;
                 result.barycentric = vec2(0.0);
                 if (emitterIndex == LIGHT_NO_EMITTER || !(selectionPdf > 0.0)) return result;
-                uint base = lightData.values[4] + emitterIndex * LIGHT_EMITTER_WORDS;
+                uint sectionIdx = emitterIndex >> 16u;
+                uint localEmitter = emitterIndex & 0xffffu;
+                uint sm = lightData.values[4] + sectionIdx * 16u;
+                vec3 sOffset = vec3(
+                    uintBitsToFloat(lightData.values[sm + 8u]),
+                    uintBitsToFloat(lightData.values[sm + 9u]),
+                    uintBitsToFloat(lightData.values[sm + 10u]));
+                uint localBase = lightData.values[sm + 7u];
+                uint localNodeCount = lightData.values[localBase];
+                uint base = localBase + 4u + localNodeCount * 10u + localEmitter * LIGHT_EMITTER_WORDS;
                 float squareRoot = sqrt(areaSample.x);
                 vec2 barycentric = vec2(squareRoot * (1.0 - areaSample.y), squareRoot * areaSample.y);
-                vec3 corner = vec3(uintBitsToFloat(lightData.values[base]), uintBitsToFloat(lightData.values[base + 1u]), uintBitsToFloat(lightData.values[base + 2u]));
-                vec3 edgeOne = vec3(uintBitsToFloat(lightData.values[base + 4u]), uintBitsToFloat(lightData.values[base + 5u]), uintBitsToFloat(lightData.values[base + 6u]));
-                vec3 edgeTwo = vec3(uintBitsToFloat(lightData.values[base + 8u]), uintBitsToFloat(lightData.values[base + 9u]), uintBitsToFloat(lightData.values[base + 10u]));
+                vec3 corner = sOffset + vec3(
+                    uintBitsToFloat(lightData.values[base]),
+                    uintBitsToFloat(lightData.values[base + 1u]),
+                    uintBitsToFloat(lightData.values[base + 2u]));
+                vec3 edgeOne = vec3(
+                    uintBitsToFloat(lightData.values[base + 4u]),
+                    uintBitsToFloat(lightData.values[base + 5u]),
+                    uintBitsToFloat(lightData.values[base + 6u]));
+                vec3 edgeTwo = vec3(
+                    uintBitsToFloat(lightData.values[base + 8u]),
+                    uintBitsToFloat(lightData.values[base + 9u]),
+                    uintBitsToFloat(lightData.values[base + 10u]));
                 float area = uintBitsToFloat(lightData.values[base + 3u]);
                 vec3 lightPosition = corner + edgeOne * barycentric.x + edgeTwo * barycentric.y;
                 vec3 delta = lightPosition - surfacePosition;
@@ -201,7 +284,10 @@ final class RayTracingShaderEmitters {
                 float distance = sqrt(max(distanceSquared, 0.0));
                 if (!(distance > 0.0) || !(area > 0.0)) return result;
                 vec3 direction = delta / distance;
-                vec3 normal = vec3(uintBitsToFloat(lightData.values[base + 12u]), uintBitsToFloat(lightData.values[base + 13u]), uintBitsToFloat(lightData.values[base + 14u]));
+                vec3 normal = vec3(
+                    uintBitsToFloat(lightData.values[base + 12u]),
+                    uintBitsToFloat(lightData.values[base + 13u]),
+                    uintBitsToFloat(lightData.values[base + 14u]));
                 float lightCosine = max(dot(normal, -direction), 0.0);
                 if (!(lightCosine > 0.0) || !(selectionPdf > 0.0)) return result;
                 result.position = lightPosition;
@@ -219,20 +305,32 @@ final class RayTracingShaderEmitters {
                 return sampleAreaLightAtIndex(surfacePosition, emitterIndex, treePdf, sampleValue.yz);
             }
             AreaLightSample sampleVolumeAreaLight(vec3 volumePosition, vec3 sampleValue) {
-                // Half of the proposal uses the light tree at the actual volume point. The other
-                // half selects uniformly among all emitters, so a light with zero tree weight at
-                // this point still has support. Both branches use the full mixture PDF below.
-                uint emitterCount = lightData.values[1];
-                if (emitterCount == 0u) {
+                uint emitterCount = lightData.values[6];
+                uint sectionCount = lightData.values[1];
+                if (emitterCount == 0u || sectionCount == 0u) {
                     return sampleAreaLightAtIndex(volumePosition, LIGHT_NO_EMITTER, 0.0, sampleValue.yz);
                 }
-                uint emitterIndex;
+                uint emitterIndex = LIGHT_NO_EMITTER;
                 float treePdf;
                 if (sampleValue.x < 0.5) {
                     emitterIndex = pickLightLeaf(volumePosition, sampleValue.x * 2.0, treePdf);
                 } else {
-                    emitterIndex = min(uint((sampleValue.x - 0.5) * 2.0 * float(emitterCount)),
+                    uint target = min(uint((sampleValue.x - 0.5) * 2.0 * float(emitterCount)),
                         emitterCount - 1u);
+                    uint lo = 0u;
+                    uint hi = sectionCount;
+                    while (lo + 1u < hi) {
+                        uint mid = (lo + hi) >> 1u;
+                        uint startIdx = lightData.values[lightData.values[4] + mid * 16u + 14u];
+                        if (startIdx <= target) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    uint sm = lightData.values[4] + lo * 16u;
+                    uint localEmitter = target - lightData.values[sm + 14u];
+                    emitterIndex = (lo << 16u) | localEmitter;
                     treePdf = emitterSelectionPdf(volumePosition, emitterIndex);
                 }
                 float selectionPdf = 0.5 * (treePdf + 1.0 / float(emitterCount));
@@ -286,7 +384,8 @@ final class RayTracingShaderEmitters {
                 float volumeDistanceSquared = dot(volumeDelta, volumeDelta);
                 if (!(volumeDistanceSquared > 1.0e-8)) return vec3(0.0);
                 vec3 volumeDirection = volumeDelta * inversesqrt(volumeDistanceSquared);
-                uint emitterBase = lightData.values[4] + light.emitterIndex * LIGHT_EMITTER_WORDS;
+                if (!isValidEmitterIndex(light.emitterIndex)) return vec3(0.0);
+                uint emitterBase = emitterWordBase(light.emitterIndex);
                 float emitterArea = uintBitsToFloat(lightData.values[emitterBase + 3u]);
                 vec3 emitterNormal = vec3(
                     uintBitsToFloat(lightData.values[emitterBase + 12u]),

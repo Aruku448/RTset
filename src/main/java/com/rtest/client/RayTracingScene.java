@@ -6,6 +6,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.client.Camera;
 import net.minecraft.client.color.block.BlockColors;
@@ -47,6 +51,14 @@ public final class RayTracingScene {
     public static final class SceneGeometry {
         private static final int FLOATS_PER_TRIANGLE_MATERIAL = 28;
         private static final AtomicLong NEXT_REVISION = new AtomicLong();
+        private static final AtomicInteger SECTION_WORKER_ID = new AtomicInteger();
+        private static final ExecutorService SECTION_WORKERS = Executors.newFixedThreadPool(
+            Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() - 1)),
+            task -> {
+                Thread worker = new Thread(task, "rtest-section-mesh-" + SECTION_WORKER_ID.incrementAndGet());
+                worker.setDaemon(true);
+                return worker;
+            });
 
         /** Geometry captured for one native Minecraft render section. */
         public static final class SectionGeometry {
@@ -60,9 +72,20 @@ public final class RayTracingScene {
             final int materialFingerprint;
             final boolean opaqueTerrain;
             final int[] emissiveTriangles;
+            final RayTracingLightTree.SectionEmitters cachedEmitters;
             // Native sections are level 0; coarse sections retain the exact hierarchy key so
             // GPU traversal never has to infer level from an origin that may be 32/64 aligned.
             final RayTracingTerrainLod.NodeKey terrainNodeKey;
+            private volatile int[] compactMaterialData;
+
+            int[] compactMaterialData() {
+                int[] cached = this.compactMaterialData;
+                if (cached == null) {
+                    cached = MaterialPalette.global().packSection(this.materialData);
+                    this.compactMaterialData = cached;
+                }
+                return cached;
+            }
 
             private SectionGeometry(int originX, int originY, int originZ, float[] vertices, float[] materialData) {
                 this(originX, originY, originZ, vertices, materialData,
@@ -102,11 +125,24 @@ public final class RayTracingScene {
                 SectionTraits traits = alignTriangleWinding(copiedVertices, copiedMaterialData);
                 this.opaqueTerrain = traits.opaqueTerrain();
                 this.emissiveTriangles = traits.emissiveTriangles();
+                this.cachedEmitters = RayTracingLightTree.extractSectionEmitters(
+                    copiedVertices, copiedMaterialData, this.emissiveTriangles);
                 this.vertices = copiedVertices;
                 this.materialData = copiedMaterialData;
                 this.triangleCount = vertices.length / 9;
                 this.vertexFingerprint = java.util.Arrays.hashCode(this.vertices);
                 this.materialFingerprint = java.util.Arrays.hashCode(this.materialData);
+            }
+
+            /** Package-private factory for Rust-built voxel section meshes entering the RT pipeline. */
+            static SectionGeometry createFromMesh(int originX, int originY, int originZ,
+                                                  float[] vertices, float[] materialData) {
+                return new SectionGeometry(originX, originY, originZ, vertices, materialData,
+                    new RayTracingTerrainLod.NodeKey(0,
+                        Math.floorDiv(originX, RayTracingTerrainLod.SECTION_SIZE),
+                        Math.floorDiv(originY, RayTracingTerrainLod.SECTION_SIZE),
+                        Math.floorDiv(originZ, RayTracingTerrainLod.SECTION_SIZE)),
+                    false);
             }
 
             /** Takes ownership of arrays that were just allocated by one capture/build step. */
@@ -205,6 +241,61 @@ public final class RayTracingScene {
                     world[i + 2] -= oz;
                 }
                 return takeOwnership(ox, oy, oz, world, mesh.materialData(), node.key());
+            }
+
+            static List<SectionGeometry> mergeRegions(
+                    List<SectionGeometry> sections, int regionSizeBlocks, int regionNodeLevel) {
+                if (sections.size() <= 1 || regionSizeBlocks <= 0) {
+                    return sections;
+                }
+                int keyScale = Math.max(1, regionSizeBlocks / (RayTracingTerrainLod.SECTION_SIZE << regionNodeLevel));
+                Map<RayTracingTerrainLod.NodeKey, List<SectionGeometry>> buckets = new LinkedHashMap<>();
+                for (SectionGeometry section : sections) {
+                    int rx = Math.floorDiv(section.originX, regionSizeBlocks);
+                    int ry = Math.floorDiv(section.originY, regionSizeBlocks);
+                    int rz = Math.floorDiv(section.originZ, regionSizeBlocks);
+                    RayTracingTerrainLod.NodeKey regionKey = new RayTracingTerrainLod.NodeKey(
+                        regionNodeLevel, rx * keyScale, ry * keyScale, rz * keyScale);
+                    buckets.computeIfAbsent(regionKey, ignored -> new ArrayList<>()).add(section);
+                }
+                List<SectionGeometry> merged = new ArrayList<>(buckets.size());
+                for (Map.Entry<RayTracingTerrainLod.NodeKey, List<SectionGeometry>> entry : buckets.entrySet()) {
+                    List<SectionGeometry> group = entry.getValue();
+                    if (group.size() == 1) {
+                        merged.add(group.get(0));
+                        continue;
+                    }
+                    RayTracingTerrainLod.NodeKey rKey = entry.getKey();
+                    int regionOx = Math.floorDiv(rKey.x(), keyScale) * regionSizeBlocks;
+                    int regionOy = Math.floorDiv(rKey.y(), keyScale) * regionSizeBlocks;
+                    int regionOz = Math.floorDiv(rKey.z(), keyScale) * regionSizeBlocks;
+                    int totalV = 0;
+                    int totalM = 0;
+                    for (SectionGeometry s : group) {
+                        totalV += s.vertices.length;
+                        totalM += s.materialData.length;
+                    }
+                    float[] verts = new float[totalV];
+                    float[] mats = new float[totalM];
+                    int vo = 0;
+                    int mo = 0;
+                    for (SectionGeometry s : group) {
+                        float dx = s.originX - regionOx;
+                        float dy = s.originY - regionOy;
+                        float dz = s.originZ - regionOz;
+                        float[] sv = s.vertices;
+                        for (int i = 0; i < sv.length; i += 3) {
+                            verts[vo + i] = sv[i] + dx;
+                            verts[vo + i + 1] = sv[i + 1] + dy;
+                            verts[vo + i + 2] = sv[i + 2] + dz;
+                        }
+                        vo += sv.length;
+                        System.arraycopy(s.materialData, 0, mats, mo, s.materialData.length);
+                        mo += s.materialData.length;
+                    }
+                    merged.add(takeOwnership(regionOx, regionOy, regionOz, verts, mats, rKey));
+                }
+                return merged;
             }
 
             int vertexFingerprint() {
@@ -435,8 +526,7 @@ public final class RayTracingScene {
                 // replaceSections(); constructing a second emitter tree here would be pure
                 // duplicate work. The merged immutable scene builds the one tree that reaches
                 // Vulkan.
-                this.lightTree = RayTracingLightTree.Data.create(List.of(),
-                    new int[0]);
+                this.lightTree = RayTracingLightTree.Data.empty();
                 this.lightTreeBuildNanos = 0;
                 this.lightTreeReused = false;
             }
@@ -480,7 +570,7 @@ public final class RayTracingScene {
             return new SceneGeometry(sections, new float[0], new float[0], source.pbrData,
                 sectionTriangleCount(sections), renderDistanceChunks,
                 source.originX, source.originY, source.originZ, false,
-                NEXT_REVISION.incrementAndGet(), true, false,
+                source.revision(), true, false,
                 previousActive.materialLayout.updatePreservingAddresses(sections), previousActive);
         }
 
@@ -641,6 +731,7 @@ public final class RayTracingScene {
             private final List<BlockPos> sectionOrigins;
             private final List<BlockPos> windowOrigins;
             private final List<SectionGeometry> sections = new ArrayList<>();
+            private final List<CompletableFuture<SectionGeometry>> pendingSections = new ArrayList<>();
             private final RayTracingPbrMaterials pbrMaterials;
             private final boolean ownsPbrMaterials;
             private int cursor;
@@ -727,12 +818,18 @@ public final class RayTracingScene {
 
             /** Captures at most {@code sectionBudget} sections on this call. */
             public boolean step(int sectionBudget) {
+                return step(sectionBudget, Long.MAX_VALUE);
+            }
+
+            /** Captures up to {@code sectionBudget} sections within {@code timeBudgetNanos}. */
+            public boolean step(int sectionBudget, long timeBudgetNanos) {
                 if (this.closed) {
                     throw new IllegalStateException("Scene capture session is closed");
                 }
                 if (sectionBudget <= 0) {
                     throw new IllegalArgumentException("Section capture budget must be positive");
                 }
+                long startedNanos = System.nanoTime();
                 int end = Math.min(this.sectionOrigins.size(), this.cursor + sectionBudget);
                 while (this.cursor < end) {
                     BlockPos origin = this.sectionOrigins.get(this.cursor++);
@@ -772,23 +869,40 @@ public final class RayTracingScene {
                     CompiledSectionMeshCache.CompiledMesh source = pbrNeedsSpriteCapture
                         || containsFluid || hasGlass || containsEmitter || containsVegetation
                         ? null : compiled;
-                    SectionGeometry section = captureSection(
-                        this.level, this.modelSet, this.fluidModelSet, this.blockColors,
-                        this.pbrMaterials, origin, capturedSection, source, fluidEnabled,
-                        capturedSection != null ? sodium : null);
-                    if (containsFluid) {
-                        this.fluidSections++;
-                    }
-                    if (sodium != null && capturedSection != null) {
+                    if (sodium != null && (capturedSection == null || !fluidEnabled || !capturedSection.hasFluid())) {
                         this.sodiumMeshSections++;
-                        if (containsFluid) this.sodiumHybridFluidSections++;
+                        final SodiumTerrainMeshCache.Mesh sodiumMesh = sodium;
+                        final RayTracingPbrMaterials pbr = this.pbrMaterials;
+                        this.pendingSections.add(CompletableFuture.supplyAsync(
+                            () -> captureSodiumSection(origin, sodiumMesh, pbr), SECTION_WORKERS));
                     } else if (source != null) {
                         this.compiledMeshSections++;
+                        final CompiledSectionMeshCache.CompiledMesh compiledMesh = source;
+                        this.pendingSections.add(CompletableFuture.supplyAsync(
+                            () -> new SectionGeometry(origin.getX(), origin.getY(), origin.getZ(),
+                                compiledMesh.vertices, compiledMesh.materialData),
+                            SECTION_WORKERS));
                     } else {
-                        this.cpuFallbackSections++;
+                        SectionGeometry section = captureSection(
+                            this.level, this.modelSet, this.fluidModelSet, this.blockColors,
+                            this.pbrMaterials, origin, capturedSection, null, fluidEnabled,
+                            capturedSection != null ? sodium : null);
+                        if (containsFluid) {
+                            this.fluidSections++;
+                        }
+                        if (sodium != null && capturedSection != null) {
+                            this.sodiumMeshSections++;
+                            if (containsFluid) this.sodiumHybridFluidSections++;
+                        } else {
+                            this.cpuFallbackSections++;
+                        }
+                        if (section != null) {
+                            this.sections.add(section);
+                        }
                     }
-                    if (section != null) {
-                        this.sections.add(section);
+                    if (timeBudgetNanos != Long.MAX_VALUE
+                            && System.nanoTime() - startedNanos >= timeBudgetNanos) {
+                        break;
                     }
                 }
                 return this.isComplete();
@@ -834,6 +948,15 @@ public final class RayTracingScene {
                 }
                 if (this.closed) {
                     throw new IllegalStateException("Scene capture session is closed");
+                }
+                if (!this.pendingSections.isEmpty()) {
+                    for (CompletableFuture<SectionGeometry> future : this.pendingSections) {
+                        SectionGeometry built = future.join();
+                        if (built != null) {
+                            this.sections.add(built);
+                        }
+                    }
+                    this.pendingSections.clear();
                 }
                 if (allowFallback && this.sections.isEmpty()) {
                     addFallbackGeometry(this.sections, this.cameraPosition);
@@ -893,12 +1016,70 @@ public final class RayTracingScene {
             public void close() {
                 if (!this.closed) {
                     this.closed = true;
+                    for (CompletableFuture<SectionGeometry> future : this.pendingSections) {
+                        future.cancel(false);
+                    }
+                    this.pendingSections.clear();
                     this.sections.clear();
                     if (this.ownsPbrMaterials) {
                         this.pbrMaterials.close();
                     }
                 }
             }
+        }
+
+        static SceneGeometry fromVoxelSections(
+                List<SectionGeometry> sections,
+                Vec3 cameraPosition,
+                int renderDistanceChunks,
+                RayTracingPbrMaterials pbrMaterials) {
+            Map<Long, SectionGeometry> unique = new LinkedHashMap<>(sections.size());
+            for (SectionGeometry sec : sections) {
+                unique.put(sectionOriginKey(sec), sec);
+            }
+            List<SectionGeometry> copy = new ArrayList<>(unique.values());
+            if (copy.isEmpty()) {
+                addFallbackGeometry(copy, cameraPosition);
+            }
+            int[] pbrData = pbrMaterials != null ? pbrMaterials.packedData() : new int[0];
+            return new SceneGeometry(
+                copy,
+                new float[0],
+                new float[0],
+                pbrData,
+                sectionTriangleCount(copy),
+                renderDistanceChunks,
+                cameraPosition.x,
+                cameraPosition.y,
+                cameraPosition.z,
+                false,
+                NEXT_REVISION.incrementAndGet(),
+                true,
+                false);
+        }
+
+        static SceneGeometry fromVoxelDelta(
+                List<SectionGeometry> sections,
+                Vec3 cameraPosition,
+                int renderDistanceChunks) {
+            Map<Long, SectionGeometry> unique = new LinkedHashMap<>(sections.size());
+            for (SectionGeometry sec : sections) {
+                unique.put(sectionOriginKey(sec), sec);
+            }
+            return new SceneGeometry(
+                new ArrayList<>(unique.values()),
+                new float[0],
+                new float[0],
+                new int[0],
+                0,
+                renderDistanceChunks,
+                cameraPosition.x,
+                cameraPosition.y,
+                cameraPosition.z,
+                true,
+                NEXT_REVISION.incrementAndGet(),
+                false,
+                false);
         }
 
         public static SceneGeometry capture(
@@ -996,28 +1177,52 @@ public final class RayTracingScene {
                         if (sodium != null || state.getRenderShape() != RenderShape.MODEL) {
                             continue;
                         }
+                        // Fast-path interior neighbors directly from the already-resolved section
+                        // palette instead of routing 6x4096 neighbor lookups through ClientLevel.
+                        boolean interior = localX > 0 && localX < 15
+                            && localY > 0 && localY < 15
+                            && localZ > 0 && localZ < 15;
+                        Direction[] directions = Direction.values();
+                        BlockState[] neighbors = new BlockState[directions.length];
+                        boolean anyFaceVisible = false;
+                        for (int d = 0; d < directions.length; d++) {
+                            Direction direction = directions[d];
+                            BlockState neighbor;
+                            if (interior) {
+                                neighbor = capturedSection.getBlockState(
+                                    localX + direction.getStepX(),
+                                    localY + direction.getStepY(),
+                                    localZ + direction.getStepZ());
+                            } else {
+                                neighborPosition.set(x + direction.getStepX(),
+                                    y + direction.getStepY(), z + direction.getStepZ());
+                                neighbor = level.getBlockState(neighborPosition);
+                            }
+                            neighbors[d] = neighbor;
+                            if (Block.shouldRenderFace(level, position, state, neighbor, direction)) {
+                                anyFaceVisible = true;
+                            }
+                        }
+                        if (!anyFaceVisible && state.canOcclude() && state.isSolidRender()) {
+                            continue;
+                        }
                         BlockStateModel model = modelSet.get(state);
                         parts.clear();
                         // setSeed matches RandomSource.create(seed) while reusing one instance.
                         random.setSeed(state.getSeed(position));
                         model.collectParts(level, position, state, random, parts);
+                        boolean modelHasAuthoredEmission = RayTracingModelEmission.hasAuthoredEmission(parts);
                         for (BlockStateModelPart part : parts) {
-                            for (Direction direction : Direction.values()) {
-                                neighborPosition.set(x + direction.getStepX(),
-                                    y + direction.getStepY(), z + direction.getStepZ());
-                                BlockState neighbor = level.getBlockState(neighborPosition);
-                                // Match vanilla face culling instead of only testing
-                                // isSolidRender(). Two adjacent glass blocks do not satisfy that
-                                // test, so their shared internal faces used to reach the path
-                                // tracer as bogus dielectric interfaces.
-                                if (!Block.shouldRenderFace(level, position, state, neighbor, direction)) {
+                            for (int d = 0; d < directions.length; d++) {
+                                Direction direction = directions[d];
+                                if (!Block.shouldRenderFace(level, position, state, neighbors[d], direction)) {
                                     continue;
                                 }
                                 addQuads(sectionVertices, sectionMaterialData, sectionOrigin, position, state,
-                                    part.getQuads(direction), pbrMaterials, blockColors, level);
+                                    part.getQuads(direction), pbrMaterials, blockColors, level, modelHasAuthoredEmission);
                             }
                             addQuads(sectionVertices, sectionMaterialData, sectionOrigin, position, state,
-                                part.getQuads(null), pbrMaterials, blockColors, level);
+                                part.getQuads(null), pbrMaterials, blockColors, level, modelHasAuthoredEmission);
                         }
                     }
                 }
@@ -1049,7 +1254,7 @@ public final class RayTracingScene {
                 String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
                 boolean translucent = quad.materialInfo().layer().translucent()
                     || name.contains("glass") || name.contains("water");
-                MaterialProperties properties = materialProperties(state, quad);
+                MaterialProperties properties = materialProperties(state, quad, captured.modelHasAuthoredEmission());
                 // Positions already include Sodium's section-local model offset. The block
                 // position is the section origin so it is not applied a second time.
                 addOrientedTriangle(vertices, materials, origin, origin,
@@ -1452,7 +1657,8 @@ public final class RayTracingScene {
             List<BakedQuad> quads,
             RayTracingPbrMaterials pbrMaterials,
             BlockColors blockColors,
-            ClientLevel level
+            ClientLevel level,
+            boolean modelHasAuthoredEmission
         ) {
             String blockName = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
             for (BakedQuad quad : quads) {
@@ -1466,7 +1672,7 @@ public final class RayTracingScene {
                 // sprite contains transparent pixels; the shader still applies the 0.5 cutoff.
                 boolean alphaTest = !translucent;
                 int tint = 0xFFFFFF;
-                MaterialProperties properties = materialProperties(state, quad);
+                MaterialProperties properties = materialProperties(state, quad, modelHasAuthoredEmission);
                 int tintIndex = quad.materialInfo().tintIndex();
                 if (tintIndex >= 0) {
                     BlockTintSource tintSource = blockColors.getTintSource(state, tintIndex);
@@ -1567,7 +1773,8 @@ public final class RayTracingScene {
                                          float opacity, float dispersionScale) {
         }
 
-        private static MaterialProperties materialProperties(BlockState state, BakedQuad quad) {
+        private static MaterialProperties materialProperties(BlockState state, BakedQuad quad,
+                                                             boolean modelHasAuthoredEmission) {
             String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
             boolean metal = name.contains("iron")
                 || name.contains("gold")
@@ -1580,12 +1787,11 @@ public final class RayTracingScene {
             // non-zero GGX lobe turns colored transmission into a noisy optional branch.
             float roughness = translucent ? 0.0F : (metal ? 0.38F : 0.88F);
             float metallic = metal ? 0.72F : 0.0F;
-            // BakedQuad.materialInfo().lightEmission() only carries the model JSON "light_emission"
-            // field, which vanilla models (lantern, glowstone, sea_lantern, torch, ...) never author.
-            // The block-state light level is the authoritative source; keep the model value as an
-            // override so resource-pack models that self-illuminate still contribute.
-            int blockLightLevel = Math.max(state.getLightEmission(),
-                quad.materialInfo().lightEmission());
+            // Models with authored emission opt into surface-level lighting: a lampshade may
+            // share the bulb's atlas without emitting. Legacy/vanilla models with no authored
+            // emission still need their world-light fallback (torch, glowstone, lantern, ...).
+            int blockLightLevel = RayTracingModelEmission.materialLevel(state.getLightEmission(),
+                quad.materialInfo().lightEmission(), modelHasAuthoredEmission);
             // Block light feeds both the visible glow and the light-tree emitters. The scalar map
             // alone is far below the sun's effective irradiance scale, so an indoor scene renders
             // nearly black next to clipped lamps; emissionScale recalibrates it.

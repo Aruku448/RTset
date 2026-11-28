@@ -38,7 +38,7 @@ public final class LightTreeReuseMathTest {
         if (changed.lightTree == equivalent.lightTree) throw new AssertionError("changed emission reused old light PDF");
         SceneGeometry resized = merge(first, dark, section(16, 4, 0));
         exact(resized);
-        if (resized.lightTree == first.lightTree) throw new AssertionError("changed material-map extent reused old words");
+        if (resized.lightTree != first.lightTree) throw new AssertionError("non-emissive extent change should reuse two-level light tree");
         // An equivalent recapture must preserve source order, emitter IDs and scene identity.
         SceneGeometry tied = scene(List.of(section(0, 2, 1), section(16, 2, 1)));
         SceneGeometry reordered = merge(tied, tied.sections.getFirst(), section(0, 2, 1));

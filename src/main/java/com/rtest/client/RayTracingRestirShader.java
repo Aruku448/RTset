@@ -57,6 +57,7 @@ final class RayTracingRestirShader {
             int spectralChannel;
             bool spectralMasked;
             float mediumIor;
+            float etaScale;
             vec3 primaryPosition;
             vec3 primaryBaseColor;
             vec4 primaryLocalPosition;
@@ -207,11 +208,12 @@ final class RayTracingRestirShader {
                 && dot(restirDecodeNormal(geometry.w), normal) > 0.9;
         }
         float restirEmitterArea(uint emitter) {
-            return uintBitsToFloat(lightData.values[lightData.values[4] + emitter * LIGHT_EMITTER_WORDS + 3u]);
+            if (!isValidEmitterIndex(emitter)) return 0.0;
+            return uintBitsToFloat(lightData.values[emitterWordBase(emitter) + 3u]);
         }
         AreaLightSample restirLight(vec3 position, vec4 sampleData) {
             uint emitter = floatBitsToUint(sampleData.w);
-            if (emitter >= lightData.values[1] || !(sampleData.z > 0.0))
+            if (!isValidEmitterIndex(emitter) || !(sampleData.z > 0.0))
                 return sampleAreaLightAtIndex(position, LIGHT_NO_EMITTER, 0.0, vec2(0.0));
             float edge = sampleData.x + sampleData.y;
             vec2 uv = vec2(edge * edge, edge > 0.0 ? sampleData.y / edge : 0.0);
@@ -222,14 +224,14 @@ final class RayTracingRestirShader {
         float restirDirectTarget(vec3 position, vec3 normal, vec3 view, vec3 color,
                 float roughness, float metallic, float reflectivity, vec2 energy, vec4 sampleData) {
             uint emitter = floatBitsToUint(sampleData.w);
-            if (emitter >= lightData.values[1]) return 1e-6;
+            if (!isValidEmitterIndex(emitter)) return 1e-6;
             float area = restirEmitterArea(emitter);
             // The target must not depend on the stochastic incoming UCW. Use a unit
             // triangle-selection proposal solely to recover the receiver geometry term.
             vec4 geometrySample = vec4(sampleData.xy, area, sampleData.w);
             AreaLightSample light = restirLight(position, geometrySample);
             vec3 contribution = vec3(0.0);
-            if (light.pdf > 0.0 && emitter < lightData.values[1]) {
+            if (light.pdf > 0.0) {
                 float specularProbability = preparedSpecularSampleProbability(energy, roughness, metallic);
                 BsdfValue bsdf = evaluateBsdf(normal, view, light.direction, color, roughness,
                     metallic, reflectivity, 1.0 - metallic, 1.0 - specularProbability, specularProbability, energy);

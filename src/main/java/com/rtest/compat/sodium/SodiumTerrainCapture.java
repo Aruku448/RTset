@@ -22,6 +22,12 @@ public final class SodiumTerrainCapture {
                                ChunkVertexEncoder.Vertex[] vertices) {
         var build = SodiumTerrainMeshCache.active();
         if (build == null || !build.accepting()) return;
+        // A custom model emitter may bypass DefaultModelEmitter. Do not guess from visible
+        // quads or leak the preceding block's policy; let the complete CPU path classify it.
+        if (!build.modelEmissionKnown()) {
+            build.fail(SodiumTerrainMeshCache.Failure.MODEL_EMISSION_CONTEXT);
+            return;
+        }
         try {
             var sprite = quad.sprite(SpriteFinderCache.forBlockAtlas());
             var layer = quad.getRenderType();
@@ -39,7 +45,8 @@ public final class SodiumTerrainCapture {
                     quad.emissive() ? 15 : 0),
                 BakedNormals.UNSPECIFIED, BakedColors.DEFAULT);
             build.append(new SodiumTerrainMeshCache.Quad(state, geometry,
-                rgb(vertices[0].color), rgb(vertices[1].color), rgb(vertices[2].color), rgb(vertices[3].color)));
+                rgb(vertices[0].color), rgb(vertices[1].color), rgb(vertices[2].color), rgb(vertices[3].color),
+                build.modelHasAuthoredEmission()));
         } catch (RuntimeException | LinkageError exception) {
             build.fail(SodiumTerrainMeshCache.Failure.CAPTURE_EXCEPTION);
             if (REPORTED_FAILURE.compareAndSet(false, true)) {

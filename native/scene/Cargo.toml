@@ -1,0 +1,12 @@
+[package]
+name = "rtest_scene"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "rtest_scene"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rayon = "1.10"
+flate2 = "1.0"

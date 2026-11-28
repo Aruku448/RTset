@@ -34,6 +34,15 @@ public final class RayTracingClientConfig {
     public final ModConfigSpec.BooleanValue primeAtmosphereEnabled;
     public final ModConfigSpec.BooleanValue volumetricLightingEnabled;
     public final ModConfigSpec.DoubleValue volumetricLightingStrength;
+    public final ModConfigSpec.BooleanValue cloudEnabled;
+    public final ModConfigSpec.DoubleValue cloudCoverage;
+    public final ModConfigSpec.DoubleValue cloudDensity;
+    public final ModConfigSpec.DoubleValue cloudBaseY;
+    public final ModConfigSpec.DoubleValue cloudThickness;
+    public final ModConfigSpec.DoubleValue cloudBrightness;
+    public final ModConfigSpec.DoubleValue cloudAmbient;
+    public final ModConfigSpec.IntValue cloudViewSteps;
+    public final ModConfigSpec.IntValue cloudLightSteps;
     public final ModConfigSpec.DoubleValue volumetricFogDensity;
     public final ModConfigSpec.IntValue atmosphereAltitudeOffsetMeters;
     public final ModConfigSpec.IntValue volumetricLightingQuality;
@@ -41,6 +50,7 @@ public final class RayTracingClientConfig {
     public final ModConfigSpec.DoubleValue sunAngleOffset;
     public final ModConfigSpec.DoubleValue sunAzimuthOffset;
     public final ModConfigSpec.IntValue giBounces;
+    public final ModConfigSpec.IntValue giSamplingEighths;
     public final ModConfigSpec.BooleanValue restirDirectEnabled;
     public final ModConfigSpec.BooleanValue restirSuffixEnabled;
     public final ModConfigSpec.IntValue restirCandidates;
@@ -64,6 +74,7 @@ public final class RayTracingClientConfig {
     public final ModConfigSpec.BooleanValue terrainLodFarCacheEnabled;
     public final ModConfigSpec.IntValue terrainLodFarRadiusChunks;
     public final ModConfigSpec.BooleanValue terrainLodGpuTraversalEnabled;
+    public final ModConfigSpec.BooleanValue terrainLodWhiteRoughMaterial;
     public final ModConfigSpec.BooleanValue pbrParallaxEnabled;
     public final ModConfigSpec.BooleanValue pbrEntityParallaxEnabled;
     public final ModConfigSpec.DoubleValue pbrParallaxDepth;
@@ -75,6 +86,7 @@ public final class RayTracingClientConfig {
     public final ModConfigSpec.BooleanValue primeColorManagementEnabled;
     public final ModConfigSpec.BooleanValue fluidRtEnabled;
     public final ModConfigSpec.BooleanValue dynamicEntityMvpEnabled;
+    public final ModConfigSpec.BooleanValue rtTraceDispatchEnabled;
     public final ModConfigSpec.BooleanValue nrdEnabled;
     public final ModConfigSpec.BooleanValue nrdEntityEnabled;
     public final ModConfigSpec.DoubleValue nrdStrength;
@@ -196,6 +208,33 @@ public final class RayTracingClientConfig {
         volumetricLightingQuality = builder
             .comment("Atmosphere integration quality: 1=performance, 2=balanced, 3=quality.")
             .defineInRange("volumetricLightingQuality", 2, 1, 3);
+        cloudEnabled = builder
+            .comment("Volumetric cumulus layer after NRD and before upscaling. Off by default; the march is half resolution and reads the RT depth for occlusion.")
+            .define("cloudEnabled", false);
+        cloudCoverage = builder
+            .comment("Fraction of the cloud layer filled by cumulus cells (0..1).")
+            .defineInRange("cloudCoverage", 0.5D, 0.0D, 1.0D);
+        cloudDensity = builder
+            .comment("Density multiplier for the cumulus field. Higher values thicken the cloud and darken its base.")
+            .defineInRange("cloudDensity", 0.35D, 0.05D, 4.0D);
+        cloudBaseY = builder
+            .comment("World Y of the cloud layer base.")
+            .defineInRange("cloudBaseY", 180.0D, -64.0D, 512.0D);
+        cloudThickness = builder
+            .comment("Cloud layer thickness in blocks; the reference-space profile is remapped onto this height.")
+            .defineInRange("cloudThickness", 320.0D, 16.0D, 2048.0D);
+        cloudBrightness = builder
+            .comment("Scales the cloud solar and ambient radiance without changing the rest of the RT scene.")
+            .defineInRange("cloudBrightness", 1.0D, 0.0D, 8.0D);
+        cloudAmbient = builder
+            .comment("Sky ambient contribution relative to solar radiance; keeps the shaded side of the cloud readable.")
+            .defineInRange("cloudAmbient", 0.3D, 0.0D, 1.0D);
+        cloudViewSteps = builder
+            .comment("View-ray march steps at half resolution.")
+            .defineInRange("cloudViewSteps", 32, 8, 128);
+        cloudLightSteps = builder
+            .comment("Sun-ray march steps inside the cloud for self-shadowing.")
+            .defineInRange("cloudLightSteps", 5, 1, 16);
         volumetricShadowSamples = builder
             .comment("Physical atmosphere RGB shadow budget per sun/moon: 0=all integration steps, 1-16=stratified nonnegative direct scattering (surface segments only; sky uses all steps). Fewer samples reduce ray cost but increase volume noise; medium/transmittance/multiple scattering keep full quality.")
             .defineInRange("volumetricShadowSamples", 0, 0, 16);
@@ -208,6 +247,9 @@ public final class RayTracingClientConfig {
         giBounces = builder
             .comment("Number of GI continuation rays per path; the Primary ray is not counted. 1=Debug, 2=Performance, 3=Balanced, 4=Quality/Default.")
             .defineInRange("giBounces", 4, 1, 4);
+        giSamplingEighths = builder
+            .comment("Diffuse continuation sampling in eighths: 1, 2, 3, 4, 6, or 8. Other values use full sampling.")
+            .defineInRange("giSamplingEighths", 8, 1, 8);
         pbrFormat = builder
             .comment("PBR companion texture format: labpbr, classic, or bedrock.")
             .define("pbrFormat", "labpbr",
@@ -253,13 +295,16 @@ public final class RayTracingClientConfig {
             .defineInRange("terrainLodQueueLimit", 32, 4, 256);
         terrainLodFarCacheEnabled = builder
             .comment("Retain immutable opaque terrain proxies after chunks leave the loaded client window. Unknown chunks are never fabricated.")
-            .define("terrainLodFarCacheEnabled", false);
+            .define("terrainLodFarCacheEnabled", true);
         terrainLodFarRadiusChunks = builder
-            .comment("Maximum camera distance for cached far-terrain proxies, in chunks.")
-            .defineInRange("terrainLodFarRadiusChunks", 64, 8, 256);
+            .comment("Maximum outer terrain LOD boundary in chunks (default 128, max 2048).")
+            .defineInRange("terrainLodFarRadiusChunks", 128, 8, 2048);
         terrainLodGpuTraversalEnabled = builder
             .comment("Use the experimental GPU terrain node/Hi-Z traversal to rewrite static TLAS instance masks before tracing.")
-            .define("terrainLodGpuTraversalEnabled", true);
+            .define("terrainLodGpuTraversalEnabled", false);
+        terrainLodWhiteRoughMaterial = builder
+            .comment("Override all terrain LOD proxy materials to flat white (albedo=1.0) and fully rough (roughness=1.0).")
+            .define("terrainLodWhiteRoughMaterial", false);
         pbrParallaxEnabled = builder
             .comment("Enable RT parallax occlusion mapping from the normal companion alpha channel.")
             .define("pbrParallaxEnabled", true);
@@ -297,6 +342,9 @@ public final class RayTracingClientConfig {
         dynamicEntityMvpEnabled = builder
             .comment("Legacy compatibility value. The complete-world RT path requires captured entity and block-entity geometry and re-enables this value when F8 starts RT.")
             .define("dynamicEntityMvpEnabled", true);
+        rtTraceDispatchEnabled = builder
+            .comment("Experimental: disable ray tracing dispatch while keeping the RT world, meshing, and LOD pipeline active.")
+            .define("rtTraceDispatchEnabled", true);
         nrdEnabled = builder
             .comment("Enable the NRD 4.17.3 ReBLUR diffuse/specular denoiser for opaque primary surfaces.")
             .define("nrdEnabled", true);

@@ -25,23 +25,40 @@ public final class RayTracingPipelineContractTest {
                     RayTracingCostAudit.Profile.BASELINE, RayTracingCostAudit.Profile.OPAQUE_TRAVERSAL}) {
                 for (int mode : profile == RayTracingCostAudit.Profile.BASELINE ? new int[] {0, 1, 2, 3} : new int[] {0}) {
                     for (boolean atmosphere : new boolean[] {false, true}) {
+                        for (boolean splitPrimary : profile == RayTracingCostAudit.Profile.BASELINE
+                                ? new boolean[] {false, true} : new boolean[] {false}) {
                         String raygen = RayTracingShaders.RAYGEN_SHADER;
                         if (atmosphere) raygen = raygen.replace("#version 460", "#version 460\n#define RTEST_ATMOSPHERE_LUT 1");
+                        if (splitPrimary) raygen = raygen.replace("#version 460", "#version 460\n#define RTEST_PRIMARY_CACHED 1");
                         raygen = RayTracingCostAudit.raygen(RayTracingRestirShader.variant(raygen, mode), profile);
-                        String[] sources = {raygen, RayTracingShaders.MISS_SHADER, RayTracingShaders.SHADOW_MISS_SHADER,
-                            RayTracingCostAudit.closestHit(RayTracingShaders.CLOSEST_HIT_SHADER, profile),
-                            RayTracingShaders.ANY_HIT_SHADER, RayTracingShaders.SHADOW_CLOSEST_HIT_SHADER,
-                            RayTracingShaders.SHADOW_ANY_HIT_SHADER, SkyImportanceShader.MISS, SkyImportanceShader.HIT};
-                        int[] kinds = {Shaderc.shaderc_glsl_raygen_shader, Shaderc.shaderc_glsl_miss_shader,
-                            Shaderc.shaderc_glsl_miss_shader, Shaderc.shaderc_glsl_closesthit_shader,
-                            Shaderc.shaderc_glsl_anyhit_shader, Shaderc.shaderc_glsl_closesthit_shader,
-                            Shaderc.shaderc_glsl_anyhit_shader, Shaderc.shaderc_glsl_miss_shader,
-                            Shaderc.shaderc_glsl_closesthit_shader};
-                        String label = profile.key() + "/mode" + mode + "/atmosphere=" + atmosphere;
+                        String[] sources = splitPrimary
+                            ? new String[] {raygen, RayTracingShaders.MISS_SHADER, RayTracingShaders.SHADOW_MISS_SHADER,
+                                RayTracingCostAudit.closestHit(RayTracingShaders.CLOSEST_HIT_SHADER, profile),
+                                RayTracingShaders.ANY_HIT_SHADER, RayTracingShaders.SHADOW_CLOSEST_HIT_SHADER,
+                                RayTracingShaders.SHADOW_ANY_HIT_SHADER, SkyImportanceShader.MISS, SkyImportanceShader.HIT,
+                                RayTracingShaders.PRIMARY_RAYGEN_SHADER}
+                            : new String[] {raygen, RayTracingShaders.MISS_SHADER, RayTracingShaders.SHADOW_MISS_SHADER,
+                                RayTracingCostAudit.closestHit(RayTracingShaders.CLOSEST_HIT_SHADER, profile),
+                                RayTracingShaders.ANY_HIT_SHADER, RayTracingShaders.SHADOW_CLOSEST_HIT_SHADER,
+                                RayTracingShaders.SHADOW_ANY_HIT_SHADER, SkyImportanceShader.MISS, SkyImportanceShader.HIT};
+                        int[] kinds = splitPrimary
+                            ? new int[] {Shaderc.shaderc_glsl_raygen_shader, Shaderc.shaderc_glsl_miss_shader,
+                                Shaderc.shaderc_glsl_miss_shader, Shaderc.shaderc_glsl_closesthit_shader,
+                                Shaderc.shaderc_glsl_anyhit_shader, Shaderc.shaderc_glsl_closesthit_shader,
+                                Shaderc.shaderc_glsl_anyhit_shader, Shaderc.shaderc_glsl_miss_shader,
+                                Shaderc.shaderc_glsl_closesthit_shader, Shaderc.shaderc_glsl_raygen_shader}
+                            : new int[] {Shaderc.shaderc_glsl_raygen_shader, Shaderc.shaderc_glsl_miss_shader,
+                                Shaderc.shaderc_glsl_miss_shader, Shaderc.shaderc_glsl_closesthit_shader,
+                                Shaderc.shaderc_glsl_anyhit_shader, Shaderc.shaderc_glsl_closesthit_shader,
+                                Shaderc.shaderc_glsl_anyhit_shader, Shaderc.shaderc_glsl_miss_shader,
+                                Shaderc.shaderc_glsl_closesthit_shader};
+                        String label = profile.key() + "/mode" + mode + "/atmosphere=" + atmosphere + "/split=" + splitPrimary;
                         try (MemoryStack stack = MemoryStack.stackPush()) {
                             var bindings = RayTracingPipelineContract.bindings(stack, atmosphere, true);
-                            var stages = RayTracingPipelineContract.stages(stack, new long[9]);
-                            long[] modules = new long[9];
+                            var stages = splitPrimary
+                                ? RayTracingPipelineContract.stagesWithPrimary(stack, new long[10])
+                                : RayTracingPipelineContract.stages(stack, new long[9]);
+                            long[] modules = new long[splitPrimary ? 10 : 9];
                             long descriptorLayout = 0, pipelineLayout = 0, pipeline = 0;
                             try {
                                 for (int i = 0; i < sources.length; i++) {
@@ -87,16 +104,21 @@ public final class RayTracingPipelineContractTest {
                                         .pSetLayouts(stack.longs(descriptorLayout)), null, handle));
                                     pipelineLayout = handle.get(0);
                                     var info = VkRayTracingPipelineCreateInfoKHR.calloc(1, stack).sType$Default()
-                                        .pStages(RayTracingPipelineContract.stages(stack, modules))
-                                        .pGroups(RayTracingPipelineContract.groups(stack))
+                                        .pStages(splitPrimary
+                                            ? RayTracingPipelineContract.stagesWithPrimary(stack, modules)
+                                            : RayTracingPipelineContract.stages(stack, modules))
+                                        .pGroups(splitPrimary
+                                            ? RayTracingPipelineContract.groupsWithPrimary(stack)
+                                            : RayTracingPipelineContract.groups(stack))
                                         .maxPipelineRayRecursionDepth(1).layout(pipelineLayout);
                                     check(KHRRayTracingPipeline.vkCreateRayTracingPipelinesKHR(device, 0, 0, info, null, handle));
                                     pipeline = handle.get(0);
                                     var properties = VkPhysicalDeviceRayTracingPipelinePropertiesKHR.calloc(stack).sType$Default();
                                     var props = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(properties);
                                     VK11.vkGetPhysicalDeviceProperties2(device.getPhysicalDevice(), props);
-                                    var handles = stack.malloc(7 * properties.shaderGroupHandleSize());
-                                    check(KHRRayTracingPipeline.vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, 0, 7, handles));
+                                    int groupCount = splitPrimary ? 8 : 7;
+                                    var handles = stack.malloc(groupCount * properties.shaderGroupHandleSize());
+                                    check(KHRRayTracingPipeline.vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, 0, groupCount, handles));
                                 }
                                 variants++;
                                 if (device != null) System.out.println("GPU production RT pipeline passed: " + label);
@@ -108,6 +130,7 @@ public final class RayTracingPipelineContractTest {
                                     for (long module : modules) if (module != 0) VK10.vkDestroyShaderModule(device, module, null);
                                 }
                             }
+                        }
                         }
                     }
                 }

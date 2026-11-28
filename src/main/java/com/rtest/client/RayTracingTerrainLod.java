@@ -166,6 +166,22 @@ public final class RayTracingTerrainLod {
             this.fingerprint = RayTracingTerrainLod.fingerprint(this.vertices, this.materialData);
         }
 
+        private Mesh(float[] vertices, float[] materialData, long fingerprint) {
+            this.vertices = vertices;
+            this.materialData = materialData;
+            this.fingerprint = fingerprint;
+        }
+
+        static Mesh adopt(float[] vertices, float[] materialData, long fingerprint) {
+            return new Mesh(vertices, materialData, fingerprint);
+        }
+
+        static Mesh adopt(float[] vertices, float[] materialData) {
+            return new Mesh(vertices, materialData, false);
+        }
+
+        float[] rawVertices() { return vertices; }
+        float[] rawMaterialData() { return materialData; }
         public float[] vertices() { return vertices.clone(); }
         public float[] materialData() { return materialData.clone(); }
         public int triangleCount() { return vertices.length / 9; }
@@ -193,6 +209,14 @@ public final class RayTracingTerrainLod {
         /** Rehydrates an immutable node from a proxy-store payload without exposing Mesh's constructor. */
         public static Node fromMesh(NodeKey key, float[] vertices, float[] materialData) {
             return new Node(key, new Mesh(vertices, materialData));
+        }
+
+        static Node adoptMesh(NodeKey key, float[] vertices, float[] materialData) {
+            return new Node(key, Mesh.adopt(vertices, materialData));
+        }
+
+        static Node adoptMesh(NodeKey key, float[] vertices, float[] materialData, long fingerprint) {
+            return new Node(key, Mesh.adopt(vertices, materialData, fingerprint));
         }
     }
 
@@ -329,35 +353,57 @@ public final class RayTracingTerrainLod {
         }
 
         public Selection select(View view, Hysteresis hysteresis, Set<NodeKey> previous) {
+            return select(view, hysteresis, previous, Set.of());
+        }
+
+        public Selection select(View view, Hysteresis hysteresis, Set<NodeKey> previous,
+                                Set<NodeKey> nativeLeaves) {
             Objects.requireNonNull(view, "view");
             Objects.requireNonNull(hysteresis, "hysteresis");
             Set<NodeKey> prior = previous == null ? Set.of() : Set.copyOf(previous);
+            Set<NodeKey> nativeAncestors = Set.of();
+            if (nativeLeaves != null && !nativeLeaves.isEmpty()) {
+                Set<NodeKey> ancestors = new java.util.HashSet<>();
+                for (NodeKey leaf : nativeLeaves) {
+                    if (leaf.level() != 0) continue;
+                    for (NodeKey ancestor = leaf.parent(); ancestor != null; ancestor = ancestor.parent()) {
+                        ancestors.add(ancestor);
+                    }
+                }
+                nativeAncestors = ancestors;
+            }
+            boolean horizontalChebyshev = nativeLeaves != null && !nativeLeaves.isEmpty();
             LinkedHashSet<NodeKey> selected = new LinkedHashSet<>();
             LinkedHashSet<NodeKey> nativeFallbacks = new LinkedHashSet<>();
             for (NodeKey root : roots) {
-                selectFrom(root, view, hysteresis, prior, selected, nativeFallbacks);
+                selectFrom(root, view, hysteresis, prior, nativeAncestors, horizontalChebyshev,
+                    selected, nativeFallbacks);
             }
             return new Selection(selected, nativeFallbacks);
         }
 
         private void selectFrom(NodeKey key, View view, Hysteresis hysteresis, Set<NodeKey> previous,
+                                Set<NodeKey> nativeAncestors, boolean horizontalChebyshev,
                                 Set<NodeKey> selected, Set<NodeKey> nativeFallbacks) {
             Node node = nodes.get(key);
             List<NodeKey> children = children(key);
-            boolean descendantsReady = children.stream().anyMatch(child -> hasReadyDescendant(child));
+            boolean descendantsReady = nativeAncestors.contains(key)
+                || children.stream().anyMatch(child -> hasReadyDescendant(child));
             boolean keepParent = node != null && node.ready()
-                && (!descendantsReady || shouldKeepCoarse(node, view, hysteresis, previous.contains(key)));
+                && (!descendantsReady || shouldKeepCoarse(node, view, hysteresis,
+                    previous.contains(key), horizontalChebyshev));
             if (keepParent) {
                 selected.add(key);
                 return;
             }
             if (!children.isEmpty()) {
                 for (NodeKey child : children) {
-                    selectFrom(child, view, hysteresis, previous, selected, nativeFallbacks);
+                    selectFrom(child, view, hysteresis, previous, nativeAncestors, horizontalChebyshev,
+                        selected, nativeFallbacks);
                 }
                 return;
             }
-            if (node != null && node.ready()) {
+            if (node != null && node.ready() && !nativeAncestors.contains(key)) {
                 selected.add(key);
             } else if (key.level() == 0) {
                 nativeFallbacks.add(key);
@@ -374,7 +420,20 @@ public final class RayTracingTerrainLod {
         }
 
         private static boolean shouldKeepCoarse(Node node, View view, Hysteresis hysteresis,
-                                                boolean wasSelected) {
+                                                boolean wasSelected, boolean horizontalCircular) {
+            if (horizontalCircular) {
+                Bounds b = node.bounds();
+                double cx = (b.minX() + b.maxX()) * 0.5;
+                double cz = (b.minZ() + b.maxZ()) * 0.5;
+                double horizDist = Math.hypot(cx - view.cameraX(), cz - view.cameraZ());
+                double enter = hysteresis.enterDistance();
+                double exit = hysteresis.exitDistance();
+                if (node.key().level() >= 2) {
+                    enter = Math.max(enter * 2.0, 24.0 * 16.0);
+                    exit = Math.max(exit * 2.0, 22.0 * 16.0);
+                }
+                return wasSelected ? horizDist >= exit : horizDist >= enter;
+            }
             ErrorMetric metric = error(node, view);
             if (wasSelected) {
                 return metric.distance() >= hysteresis.exitDistance()

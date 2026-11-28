@@ -88,7 +88,9 @@ public final class IncrementalGeometryContractTest {
         }
         String publish = source.substring(start, end);
         require(publish, "this.geometry = nextGeometry;");
-        require(publish, "this.restirHistoryReady = false;");
+        require(publish, "boolean sameRestirDomain = this.geometry.revision() == nextGeometry.revision()");
+        require(publish, "this.restirHistoryReadyMask &= sameRestirDomain");
+        require(publish, "RestirLayout.SUFFIX | (reuseLightData ? RestirLayout.DIRECT : 0) : 0");
         require(publish, "boolean fullTemporalReset = this.geometry.revision() != nextGeometry.revision();");
         require(publish, "if (fullTemporalReset) this.fsr.requestReset();");
         require(publish, "PRESERVE_INCREMENTAL_HISTORY");

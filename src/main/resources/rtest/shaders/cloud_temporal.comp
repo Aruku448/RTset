@@ -1,0 +1,98 @@
+#version 460
+// Half-resolution temporal reprojection and variance clamping for volumetric clouds.
+// Accumulates golden-ratio jittered samples across frames so low-step marching
+// converges to smooth, high-step GTA-style cloud edges without single-frame noise.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D resolvedAov;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D rawAov;
+layout(set = 0, binding = 2) uniform sampler2D historyAov;
+layout(set = 0, binding = 3, r32f) uniform readonly image2D sceneDepth;
+
+layout(set = 0, binding = 4, std140) uniform CloudFrameParams {
+    vec4 weatherAndFrame;   // x = rain, y = thunder, z = frameIndex, w = historyValid
+    vec4 currForwardTanX;   // xyz = current forward, w = tan(half fov x)
+    vec4 currRightTanY;     // xyz = current right, w = tan(half fov y)
+    vec4 currUp;            // xyz = current up, w = camera Y (world)
+    vec4 prevForwardTanX;   // xyz = prev forward, w = prev tanX
+    vec4 prevRightTanY;     // xyz = prev right, w = prev tanY
+    vec4 prevUp;            // xyz = prev up, w = cloud mid Y (world)
+    vec4 cameraDelta;       // xyz = currentCameraPos - prevCameraPos, w = unused
+} ubo;
+
+float saturate(float v) { return clamp(v, 0.0, 1.0); }
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 halfSize = imageSize(resolvedAov);
+    if (any(greaterThanEqual(pixel, halfSize))) {
+        return;
+    }
+
+    vec4 center = imageLoad(rawAov, pixel);
+    vec4 m1 = vec4(0.0);
+    vec4 m2 = vec4(0.0);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 p = clamp(pixel + ivec2(dx, dy), ivec2(0), halfSize - 1);
+            vec4 s = imageLoad(rawAov, p);
+            m1 += s;
+            m2 += s * s;
+        }
+    }
+    vec4 mean = m1 / 9.0;
+    vec4 variance = max(m2 / 9.0 - mean * mean, vec4(0.0));
+    vec4 stdDev = sqrt(variance);
+    // Keep alpha clamping tight to preserve crisp cauliflower cloud silhouettes.
+    vec4 clampExtent = stdDev * vec4(1.05, 1.05, 1.05, 0.90);
+    vec4 minBox = max(mean - clampExtent, vec4(0.0));
+    vec4 maxBox = mean + clampExtent;
+    maxBox.a = min(maxBox.a, 1.0);
+
+    vec4 result = center;
+    if (ubo.weatherAndFrame.w > 0.5) {
+        vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(halfSize);
+        vec2 ndc = uv * 2.0 - 1.0;
+        vec3 dir = normalize(ubo.currForwardTanX.xyz
+            + ubo.currRightTanY.xyz * (ndc.x * ubo.currForwardTanX.w)
+            + ubo.currUp.xyz * (ndc.y * ubo.currRightTanY.w));
+
+        ivec2 fullSize = imageSize(sceneDepth);
+        ivec2 fullPixel = min(ivec2(uv * vec2(fullSize)), fullSize - 1);
+        float depthValue = imageLoad(sceneDepth, fullPixel).r;
+        float reprojDist = 12000.0;
+        if (depthValue > 0.0) {
+            float viewZ = 0.05 / max(depthValue, 1.0e-6);
+            reprojDist = viewZ / max(dot(dir, ubo.currForwardTanX.xyz), 1.0e-3);
+        } else {
+            float cloudMidY = ubo.prevUp.w;
+            float camY = ubo.currUp.w;
+            float dy = dir.y;
+            if (abs(dy) > 1.0e-3) {
+                float tLayer = (cloudMidY - camY) / dy;
+                if (tLayer > 0.0) {
+                    reprojDist = clamp(tLayer, 600.0, 24000.0);
+                }
+            }
+        }
+
+        vec3 prevOffset = dir * reprojDist + ubo.cameraDelta.xyz;
+        float prevZ = dot(prevOffset, ubo.prevForwardTanX.xyz);
+        if (prevZ > 1.0e-3) {
+            vec2 prevNdc = vec2(
+                dot(prevOffset, ubo.prevRightTanY.xyz) / (prevZ * ubo.prevForwardTanX.w),
+                dot(prevOffset, ubo.prevUp.xyz) / (prevZ * ubo.prevRightTanY.w));
+            vec2 prevUv = prevNdc * 0.5 + 0.5;
+            if (all(greaterThanEqual(prevUv, vec2(0.002))) && all(lessThanEqual(prevUv, vec2(0.998)))) {
+                vec4 hist = textureLod(historyAov, prevUv, 0.0);
+                hist = clamp(hist, minBox, maxBox);
+                float moveSpeed = length(ubo.cameraDelta.xyz);
+                float alpha = mix(0.28, 0.48, saturate(moveSpeed * 0.08));
+                result = mix(hist, center, alpha);
+            }
+        }
+    }
+
+    imageStore(resolvedAov, pixel, vec4(max(result.rgb, vec3(0.0)), clamp(result.a, 0.0, 1.0)));
+}

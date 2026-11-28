@@ -52,7 +52,7 @@ public final class SceneGeometryMergeContractTest {
         assertReusedCaptureScratch(source);
         require(merge, "false,\n                this.revision");
         require(probeSource, "private static final int SECTIONS_PER_TRANSACTION = 512;");
-        require(probeSource, "private static final int INITIAL_CAPTURE_SECTIONS_PER_FRAME = 4;");
+        require(probeSource, "private static final int INITIAL_CAPTURE_SECTIONS_PER_FRAME = 32;");
         require(probeSource, "TERRAIN_DIRTY_IDLE_FLUSH_NANOS = 250_000_000L;");
         require(probeSource, "TERRAIN_DIRTY_MAX_BATCH_AGE_NANOS = 2_000_000_000L;");
         require(probeSource, "pendingDirtySections.size() >= SECTIONS_PER_TRANSACTION");
@@ -62,6 +62,7 @@ public final class SceneGeometryMergeContractTest {
         require(probeSource, "if (smokeGeometry.triangleCount() <= MAX_TRIANGLES_BEFORE_TERRAIN_LOD_READY)");
         require(probeSource,
             "int sectionBudget = smokeGeometry == null\n                ? INITIAL_CAPTURE_SECTIONS_PER_FRAME\n                : SECTIONS_PER_FRAME;");
+        require(probeSource, "captureSession.step(sectionBudget, timeBudgetNanos);");
         require(probeSource, "if (activeDirtySections.size() >= SECTIONS_PER_TRANSACTION)");
         require(probeSource, "private static final ExecutorService GEOMETRY_MERGE_EXECUTOR");
         require(probeSource, "CompletableFuture.supplyAsync");

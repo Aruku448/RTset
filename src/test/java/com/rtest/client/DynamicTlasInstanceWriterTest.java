@@ -46,6 +46,18 @@ public final class DynamicTlasInstanceWriterTest {
         if (!java.util.Arrays.equals(bytes.array(), indexedBytes.array())) {
             throw new AssertionError("Indexed TLAS writes differ from the public frame writer");
         }
+        if (!PackedBufferDelta.ranges(bytes.array(), indexedBytes.array(), 128, 64, false).isEmpty()) {
+            throw new AssertionError("Replaying a captured frame must not update identical TLAS input");
+        }
+        DynamicTlasInstanceWriter.write(indexedBytes, 2, instancesBySlot,
+            Map.of(7L, 0x5678L), Map.of(7L, 9), 0x9999L, 0, 0, 0);
+        var changedAddress = PackedBufferDelta.ranges(bytes.array(), indexedBytes.array(), 128, 64, false);
+        if (changedAddress.size() != 1 || changedAddress.getFirst().length() != 64) {
+            throw new AssertionError("BLAS replacement at a stable transform must publish its one instance");
+        }
+        if (PackedBufferDelta.ranges(bytes.array(), bytes.array(), 128, 64, true).getFirst().length() != 128) {
+            throw new AssertionError("Geometry publication must restore every dynamic slot even if unchanged");
+        }
         DynamicTlasInstanceWriter.write(bytes, 2, frame, Map.of(), Map.of(), 0x9999L);
         if ((bytes.getInt(48) >>> 24) != DynamicTlasInstanceWriter.UNTRACED_INSTANCE_MASK) {
             throw new AssertionError("Missing player BLAS must stay active but invisible to trace masks");

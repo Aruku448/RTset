@@ -1,0 +1,132 @@
+#version 460
+// Generates a 512x512 orthographic sun-direction cloud transmittance shadow map
+// matching the physical tropospheric cloud deck in cloud_march.comp.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r16f) uniform writeonly image2D cloudShadowMap;
+layout(set = 0, binding = 1) uniform sampler3D shapeTex;
+layout(set = 0, binding = 2) uniform sampler3D detailTex;
+layout(set = 0, binding = 3) uniform sampler2D cellsTex;
+layout(set = 0, binding = 4) uniform sampler2D weatherTex;
+
+layout(set = 0, binding = 5, std140) uniform CloudFrameParams {
+    vec4 weatherAndFrame;   // x = rain, y = thunder, z = frameIndex, w = historyValid
+    vec4 currForwardTanX;
+    vec4 currRightTanY;
+    vec4 currUp;
+    vec4 prevForwardTanX;
+    vec4 prevRightTanY;
+    vec4 prevUp;
+    vec4 cameraDelta;
+} ubo;
+
+layout(push_constant) uniform ShadowParams {
+    vec4 sunDirection;      // xyz = direction to sun, w = seconds
+    vec4 cloudShape;        // x = coverage, y = density, z = baseY, w = thickness
+    vec4 cloudQuality;      // zw = camera XZ world coordinates
+} pc;
+
+const float REAL_BASE_ALTITUDE = 863.0;
+const float REAL_THICKNESS = 3200.0;
+const float SHADOW_EXTENT = 24000.0;
+const float SHAPE_SCALE = 1.0 / 4800.0;
+const float SIGMA = 0.036;
+
+float saturate(float v) { return clamp(v, 0.0, 1.0); }
+float remap(float v, float lo, float hi, float nlo, float nhi) {
+    return nlo + (clamp(v, lo, hi) - lo) / max(hi - lo, 1.0e-5) * (nhi - nlo);
+}
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+float valueNoise2D(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbm2D(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+    for (int i = 0; i < 3; i++) {
+        v += a * valueNoise2D(p);
+        p = rot * p * 2.03 + vec2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float heightGradient(float h, float type) {
+    float cumulus = remap(h, 0.0, 0.08, 0.0, 1.0) * remap(h, 0.25, 0.65, 1.0, 0.0);
+    float congestus = remap(h, 0.0, 0.07, 0.0, 1.0) * remap(h, 0.50, 0.90, 1.0, 0.0);
+    float cumulonimbus = remap(h, 0.0, 0.06, 0.0, 1.0) * remap(h, 0.80, 1.0, 1.0, 0.0);
+    float a = clamp(type * 2.0, 0.0, 1.0);
+    float b = clamp(type * 2.0 - 1.0, 0.0, 1.0);
+    return mix(mix(cumulus, congestus, a), cumulonimbus, b);
+}
+
+void sampleSynopticWeather(vec2 xz, float rain, float thunder, out float coverage, out float cloudType) {
+    vec2 p = xz * (1.0 / 22000.0);
+    float warp = fbm2D(p * 0.65 + vec2(3.7, 9.2));
+    float moisture = fbm2D(p + vec2(warp * 0.90, -warp * 0.70));
+    float baseCov = smoothstep(0.24, 0.62, moisture);
+    coverage = mix(baseCov, max(baseCov, 0.88), saturate(rain * 0.75 + thunder * 0.25));
+    float convection = fbm2D(p * 1.25 + vec2(11.3, 5.1));
+    cloudType = saturate(mix(smoothstep(0.22, 0.65, convection), 0.96, max(rain * 0.5, thunder)));
+}
+
+float coarseDensity(vec3 worldPos, float h, float rain, float thunder) {
+    if (h <= 0.0 || h >= 1.0) return 0.0;
+    vec2 wind = vec2(pc.sunDirection.w * 6.0, pc.sunDirection.w * 1.8);
+    vec3 sp = worldPos + vec3(wind.x, 0.0, wind.y);
+    sp.xz += vec2(0.85, 0.35) * (h * 450.0);
+
+    float coverage, cloudType;
+    sampleSynopticWeather(worldPos.xz + wind * 0.3, rain, thunder, coverage, cloudType);
+    if (coverage <= 0.002) return 0.0;
+
+    vec2 shape = textureLod(shapeTex, sp * SHAPE_SCALE, 0.0).rg;
+    float base = remap(shape.r, shape.g * 0.45 - 0.55, 1.0, 0.0, 1.0);
+    base *= heightGradient(h, cloudType);
+    base = remap(base, 1.0 - coverage, 1.0, 0.0, 1.0) * coverage;
+    return max(base, 0.0) * (1.0 + rain * 0.35 + thunder * 0.55);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(cloudShadowMap);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+
+    float rain = saturate(ubo.weatherAndFrame.x);
+    float thunder = saturate(ubo.weatherAndFrame.y);
+
+    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(size);
+    vec2 baseXZ = pc.cloudQuality.zw + (uv * 2.0 - 1.0) * SHADOW_EXTENT;
+
+    vec3 sun = normalize(pc.sunDirection.xyz);
+    float sinEl = max(sun.y, 0.12);
+    vec2 sunSlope = sun.xz / sinEl;
+
+    const int SHADOW_STEPS = 5;
+    float od = 0.0;
+    float dh = 1.0 / float(SHADOW_STEPS);
+    float stepWorld = REAL_THICKNESS * dh / sinEl;
+    for (int i = 0; i < SHADOW_STEPS; i++) {
+        float h = (float(i) + 0.5) * dh;
+        vec2 xz = baseXZ + sunSlope * ((h - 0.5) * REAL_THICKNESS);
+        vec3 wp = vec3(xz.x, REAL_BASE_ALTITUDE + h * REAL_THICKNESS, xz.y);
+        od += coarseDensity(wp, h, rain, thunder) * stepWorld;
+    }
+    float trans = exp(-od * SIGMA * 0.55);
+    imageStore(cloudShadowMap, pixel, vec4(clamp(trans, 0.0, 1.0), 0.0, 0.0, 1.0));
+}

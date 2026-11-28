@@ -91,6 +91,17 @@ final class RayTracingAtmosphereSegmentShader {
             }
 
             // ------------------------------------------------------------------ spectrum / medium
+            PhysicalAtmMedium physicalAtmMediumFromInterval(uint lo, uint hi, float t) {
+                uint a = PATM_OFFSETS0.z + lo * 7u;
+                uint b = PATM_OFFSETS0.z + hi * 7u;
+                PhysicalAtmMedium result;
+                result.extinction = mix(primeAtmData.values[a + 1u], primeAtmData.values[b + 1u], t);
+                for (int j = 0; j < 5; j++) {
+                    result.scattering[j] = mix(primeAtmData.values[a + 2u + uint(j)],
+                        primeAtmData.values[b + 2u + uint(j)], t);
+                }
+                return result;
+            }
             PhysicalAtmMedium physicalAtmMedium(float h) {
                 uint lo = 0u;
                 uint hi = PATM_OFFSETS1.z - 1u;
@@ -106,13 +117,43 @@ final class RayTracingAtmosphereSegmentShader {
                 uint b = PATM_OFFSETS0.z + hi * 7u;
                 float t = clamp((h - primeAtmData.values[a].x)
                     / (primeAtmData.values[b].x - primeAtmData.values[a].x), 0.0, 1.0);
-                PhysicalAtmMedium result;
-                result.extinction = mix(primeAtmData.values[a + 1u], primeAtmData.values[b + 1u], t);
-                for (int j = 0; j < 5; j++) {
-                    result.scattering[j] = mix(primeAtmData.values[a + 2u + uint(j)],
-                        primeAtmData.values[b + 2u + uint(j)], t);
+                return physicalAtmMediumFromInterval(lo, hi, t);
+            }
+            PhysicalAtmMedium physicalAtmCoherentMedium(float h, inout uvec2 bracket) {
+                uint lo = bracket.x;
+                uint hi = bracket.y;
+                float h0 = primeAtmData.values[PATM_OFFSETS0.z + lo * 7u].x;
+                float h1 = primeAtmData.values[PATM_OFFSETS0.z + hi * 7u].x;
+                if (h < h0 && lo > 0u) {
+                    hi = lo;
+                    lo -= 1u;
+                    h1 = h0;
+                    h0 = primeAtmData.values[PATM_OFFSETS0.z + lo * 7u].x;
+                } else if (h >= h1 && hi < PATM_OFFSETS1.z - 1u) {
+                    lo = hi;
+                    hi += 1u;
+                    h0 = h1;
+                    h1 = primeAtmData.values[PATM_OFFSETS0.z + hi * 7u].x;
                 }
-                return result;
+                bool lowerCovered = h >= h0 || lo == 0u;
+                bool upperCovered = h < h1 || hi == PATM_OFFSETS1.z - 1u;
+                if (!(lowerCovered && upperCovered)) {
+                    lo = 0u;
+                    hi = PATM_OFFSETS1.z - 1u;
+                    while (hi - lo > 1u) {
+                        uint mid = (lo + hi) / 2u;
+                        if (primeAtmData.values[PATM_OFFSETS0.z + 7u * mid].x <= h) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    h0 = primeAtmData.values[PATM_OFFSETS0.z + lo * 7u].x;
+                    h1 = primeAtmData.values[PATM_OFFSETS0.z + hi * 7u].x;
+                }
+                bracket = uvec2(lo, hi);
+                float t = clamp((h - h0) / (h1 - h0), 0.0, 1.0);
+                return physicalAtmMediumFromInterval(lo, hi, t);
             }
 
             PhysicalAtmPhaseStencil physicalAtmPhaseStencil(float mu) {

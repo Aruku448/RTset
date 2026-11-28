@@ -13,13 +13,23 @@ final class RayTracingPipelineContract {
     private RayTracingPipelineContract() {}
 
     static VkDescriptorSetLayoutBinding.Buffer bindings(MemoryStack stack, boolean physicalAtmosphere, boolean diagnostics) {
-        VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(physicalAtmosphere ? 44 : 33, stack);
+        VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(physicalAtmosphere ? 47 : 35, stack);
         int restirBindingStart = physicalAtmosphere ? 41 : 30;
         for (int index = 0; index < 3; index++) {
             bindings.get(restirBindingStart + index).binding(41 + index)
                 .descriptorType(index == 2 ? VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                 .descriptorCount(1).stageFlags(KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR);
         }
+        bindings.get(physicalAtmosphere ? 44 : 33).binding(44)
+            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .descriptorCount(1).stageFlags(KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+        bindings.get(physicalAtmosphere ? 46 : 34).binding(46)
+            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .descriptorCount(1).stageFlags(
+                KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR
+                    | KHRRayTracingPipeline.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+                    | KHRRayTracingPipeline.VK_SHADER_STAGE_ANY_HIT_BIT_KHR
+            );
         bindings.get(physicalAtmosphere ? 39 : 28).binding(39)
             .descriptorType(KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
             .descriptorCount(1).stageFlags(KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR);
@@ -108,6 +118,8 @@ final class RayTracingPipelineContract {
             }
             bindings.get(37).binding(37).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 .descriptorCount(1).stageFlags(KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            bindings.get(45).binding(45).descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .descriptorCount(1).stageFlags(KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR);
         }
         return bindings;
     }
@@ -150,6 +162,51 @@ final class RayTracingPipelineContract {
         groups.get(4).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
             .generalShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).closestHitShader(5)
             .anyHitShader(6).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
+        return groups;
+    }
+
+    static VkPipelineShaderStageCreateInfo.Buffer stagesWithPrimary(MemoryStack stack, long[] modules) {
+        if (modules.length != 10) throw new IllegalArgumentException("Expected ten RT shader modules");
+        VkPipelineShaderStageCreateInfo.Buffer stages = VkPipelineShaderStageCreateInfo.calloc(10, stack);
+        stages.get(0).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR).module(modules[0]).pName(stack.UTF8("main"));
+        stages.get(1).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_MISS_BIT_KHR).module(modules[1]).pName(stack.UTF8("main"));
+        stages.get(2).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_MISS_BIT_KHR).module(modules[2]).pName(stack.UTF8("main"));
+        stages.get(3).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR).module(modules[3]).pName(stack.UTF8("main"));
+        stages.get(4).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_ANY_HIT_BIT_KHR).module(modules[4]).pName(stack.UTF8("main"));
+        stages.get(5).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR).module(modules[5]).pName(stack.UTF8("main"));
+        stages.get(6).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_ANY_HIT_BIT_KHR).module(modules[6]).pName(stack.UTF8("main"));
+        stages.get(7).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_MISS_BIT_KHR).module(modules[7]).pName(stack.UTF8("main"));
+        stages.get(8).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR).module(modules[8]).pName(stack.UTF8("main"));
+        stages.get(9).sType$Default().stage(KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR).module(modules[9]).pName(stack.UTF8("main"));
+        return stages;
+    }
+
+    static VkRayTracingShaderGroupCreateInfoKHR.Buffer groupsWithPrimary(MemoryStack stack) {
+        VkRayTracingShaderGroupCreateInfoKHR.Buffer groups = VkRayTracingShaderGroupCreateInfoKHR.calloc(8, stack);
+        groups.get(5).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+            .generalShader(7).closestHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR)
+            .anyHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
+        groups.get(6).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
+            .generalShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).closestHitShader(8)
+            .anyHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
+        groups.get(0).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+            .generalShader(0).closestHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR)
+            .anyHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
+        groups.get(1).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+            .generalShader(1).closestHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR)
+            .anyHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
+        groups.get(2).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+            .generalShader(2).closestHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR)
+            .anyHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
+        groups.get(3).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
+            .generalShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).closestHitShader(3)
+            .anyHitShader(4).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
+        groups.get(4).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
+            .generalShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).closestHitShader(5)
+            .anyHitShader(6).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
+        groups.get(7).sType$Default().type(KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+            .generalShader(9).closestHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR)
+            .anyHitShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR).intersectionShader(KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR);
         return groups;
     }
 }

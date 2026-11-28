@@ -28,7 +28,7 @@ public final class RayTracingLightTreeTest {
         if (data.emitterCount() != 1) {
             throw new AssertionError("Expected one emissive triangle");
         }
-        int emitter = words[4];
+        int emitter = firstEmitterOffset(words);
         assertClose(0.0F, Float.intBitsToFloat(words[emitter + 12]), "emitter normal X");
         assertClose(1.0F, Float.intBitsToFloat(words[emitter + 13]), "emitter normal Y");
         assertClose(0.0F, Float.intBitsToFloat(words[emitter + 14]), "emitter normal Z");
@@ -47,7 +47,7 @@ public final class RayTracingLightTreeTest {
             constructor.newInstance(0, 0, 0, smallVertices, smallMaterials);
         RayTracingLightTree.Data smallData = RayTracingLightTree.build(
             List.of(smallSection), smallMaterials, 0.0, 0.0, 0.0);
-        int smallEmitter = smallData.words()[4];
+        int smallEmitter = firstEmitterOffset(smallData.words());
         assertClose(8.0F, Float.intBitsToFloat(smallData.words()[smallEmitter + 7]),
             "compact emitter radiance");
         assertClose((float)Math.PI, Float.intBitsToFloat(smallData.words()[smallEmitter + 11]),
@@ -60,7 +60,7 @@ public final class RayTracingLightTreeTest {
             constructor.newInstance(0, 0, 0, vertices, redTintMaterials);
         RayTracingLightTree.Data redData = RayTracingLightTree.build(
             List.of(redTintSection), redTintMaterials, 0.0, 0.0, 0.0);
-        int redEmitter = redData.words()[4];
+        int redEmitter = firstEmitterOffset(redData.words());
         assertClose((float)Math.PI * 0.5F,
             Float.intBitsToFloat(redData.words()[redEmitter + 11]), "tinted emitter power");
 
@@ -72,13 +72,19 @@ public final class RayTracingLightTreeTest {
         RayTracingLightTree.Data offsetData = RayTracingLightTree.build(
             List.of(darkSection, offsetSection), new float[56], 0.0, 0.0, 0.0);
         int[] offsetWords = offsetData.words();
-        int offsetEmitter = offsetWords[4];
-        if (offsetWords[offsetEmitter + 15] != 1
-                || offsetWords[offsetWords[6]] != -1
-                || offsetWords[offsetWords[6] + 1] != 0) {
-            throw new AssertionError("section-local emitter cache lost the global triangle index");
+        int offsetEmitter = firstEmitterOffset(offsetWords);
+        int sm = offsetWords[4];
+        if (offsetWords[sm + 12] != 1 || offsetWords[offsetEmitter + 15] != 0) {
+            throw new AssertionError("two-level emitter cache lost section materialBase or local triangle index");
         }
         System.out.println("RayTracingLightTree tests passed");
+    }
+
+    private static int firstEmitterOffset(int[] words) {
+        int sm = words[4];
+        int localBase = words[sm + 7];
+        int localNodeCount = words[localBase];
+        return localBase + 4 + localNodeCount * 10;
     }
 
     private static float[] material(float red, float green, float blue, float emission) {

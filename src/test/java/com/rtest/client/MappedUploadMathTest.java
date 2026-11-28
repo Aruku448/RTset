@@ -34,6 +34,7 @@ public final class MappedUploadMathTest {
 
     public static void main(String[] args) throws Exception {
         verifyLightPageUpload();
+        verifyPbrAppendUpload();
         Constructor<SectionGeometry> section = SectionGeometry.class.getDeclaredConstructor(
             int.class, int.class, int.class, float[].class, float[].class);
         section.setAccessible(true);
@@ -45,18 +46,21 @@ public final class MappedUploadMathTest {
         SceneGeometry old = scene(List.of(a)), next = scene(List.of(a, b));
         int placeholders = RayTracingDynamicInstances.DYNAMIC_PLACEHOLDER_TRIANGLES
             + RayTracingDynamicInstances.DYNAMIC_ITEM_MATERIAL_TRIANGLES;
-        int bytes = (2 + placeholders) * 28 * Float.BYTES;
+        int bytes = (2 + placeholders) * MaterialPalette.GPU_INTS_PER_TRIANGLE * Integer.BYTES;
         NativeBuffer.Mapped mapped = view(bytes);
         RayTracingMaterialBuffer.writeChangedSectionMaterials(mapped, old, next, false);
-        long placeholderStart = 2L * 28 * Float.BYTES;
-        long placeholderBytes = (long)(RayTracingDynamicInstances.DYNAMIC_PLAYER_PLACEHOLDER_MATERIAL.length
-            + RayTracingDynamicInstances.DYNAMIC_ITEM_PLACEHOLDER_MATERIAL.length) * Float.BYTES;
+        long placeholderStart = 2L * MaterialPalette.GPU_INTS_PER_TRIANGLE * Integer.BYTES;
+        long placeholderTriangles = (RayTracingDynamicInstances.DYNAMIC_PLAYER_PLACEHOLDER_MATERIAL.length
+            + RayTracingDynamicInstances.DYNAMIC_ITEM_PLACEHOLDER_MATERIAL.length)
+            / RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TRIANGLE;
+        long placeholderBytes = placeholderTriangles * MaterialPalette.GPU_INTS_PER_TRIANGLE * Integer.BYTES;
         for (long offset = placeholderStart; offset < placeholderStart + placeholderBytes; offset++) {
             if (!covered(mapped, offset)) throw new AssertionError("placeholder write missing from visibility flush at byte " + offset);
         }
         NativeBuffer.Mapped rollback = view(bytes);
         RayTracingMaterialBuffer.writeChangedSectionMaterials(rollback, old, next, true);
-        for (long offset = 28L * Float.BYTES; offset < 28L * Float.BYTES + placeholderBytes; offset++) {
+        long rollbackStart = (long)MaterialPalette.GPU_INTS_PER_TRIANGLE * Integer.BYTES;
+        for (long offset = rollbackStart; offset < rollbackStart + placeholderBytes; offset++) {
             if (!covered(rollback, offset)) throw new AssertionError("rollback placeholder flush missing at " + offset);
         }
         NativeBuffer.Mapped unchanged = view(bytes);
@@ -90,6 +94,38 @@ public final class MappedUploadMathTest {
         NativeBuffer.coalesceFlushRanges(adjacent);
         if (adjacent.size() != 1 || adjacent.getFirst()[1] != 256L * 112) throw new AssertionError("adjacent upload batching");
         System.out.println("Mapped material write/flush coverage passed (no Vulkan allocation or GPU flush performed)");
+        if (java.util.Arrays.asList(args).contains("--gpu")) MappedUploadGpuTest.run();
+    }
+
+    private static void verifyPbrAppendUpload() throws Exception {
+        var mapped = view(1024 * 1024);
+        var words = mapped.buffer().asIntBuffer();
+        for (int i = 0; i < words.capacity(); i++) words.put(i, 0x12345678);
+        int[] metadata = {901, 902, 903, 904, 905, 906, 907, 908, 909, 910};
+        int[] normal = new int[1024], specular = new int[256];
+        java.util.Arrays.fill(normal, 0x23456789);
+        java.util.Arrays.fill(specular, 0x3456789a);
+        var update = new RayTracingPbrMaterials.GpuUpdate(2, 11, metadata,
+            81920, normal, 82944, specular);
+        var metadataOnly = new RayTracingPbrMaterials.GpuUpdate(3, 21, metadata,
+            0, null, 0, null);
+        RayTracingMaterialBuffer.writePbrUpdates(mapped, List.of(update, metadataOnly), 3);
+        if (whole(mapped) || words.get(0) != 3) throw new AssertionError("PBR sparse header publication");
+        for (int word = 0; word < words.capacity(); word++) {
+            int expected = 0x12345678;
+            boolean dirty = false;
+            if (word == 0) { expected = 3; dirty = true; }
+            if (word >= 11 && word < 21) { expected = metadata[word - 11]; dirty = true; }
+            if (word >= 21 && word < 31) { expected = metadata[word - 21]; dirty = true; }
+            if (word >= 81920 && word < 82944) { expected = normal[word - 81920]; dirty = true; }
+            if (word >= 82944 && word < 83200) { expected = specular[word - 82944]; dirty = true; }
+            if (words.get(word) != expected || covered(mapped, word * 4L) != dirty)
+                throw new AssertionError("PBR append changed/flushed a clean span or missed payload at " + word);
+        }
+        NativeBuffer.Mapped empty = view(1024);
+        RayTracingMaterialBuffer.writePbrUpdates(empty, List.of(), 0);
+        if (whole(empty) || !covered(empty, 0) || covered(empty, 4))
+            throw new AssertionError("Empty PBR payload must only publish its header");
     }
 
     private static SceneGeometry scene(List<SectionGeometry> sections) throws Exception {

@@ -62,6 +62,9 @@ final class RayTracingDynamicInstances implements AutoCloseable {
         * DynamicTlasInstanceWriter.MOTION_METADATA_BYTES_PER_SLOT];
     private final byte[] uploadedDynamicMotionMetadata = new byte[64
         * DynamicTlasInstanceWriter.MOTION_METADATA_BYTES_PER_SLOT];
+    private final byte[] dynamicInstanceScratch = new byte[64 * DynamicTlasInstanceWriter.INSTANCE_SIZE];
+    private final byte[] uploadedDynamicInstances = new byte[64 * DynamicTlasInstanceWriter.INSTANCE_SIZE];
+    private boolean dynamicInstancesInitialized;
     private boolean dynamicMotionMetadataInitialized;
     // A replacement TLAS has no valid correspondence with prior secondary-ray geometry.
     private boolean dynamicHistoryResetPending = true;
@@ -76,6 +79,8 @@ final class RayTracingDynamicInstances implements AutoCloseable {
     private long dynamicMaterialBytes;
     private long dynamicBlasBatchCount;
     private long dynamicMetadataUploadCount;
+    private long dynamicInstanceBytes;
+    private long dynamicMetadataBytes;
 
     // Borrowed for one update; all buffers remain owned by RayTracingVulkanPass.
     private VulkanDevice device;
@@ -131,7 +136,8 @@ final class RayTracingDynamicInstances implements AutoCloseable {
     Stats stats() {
         return new Stats(this.dynamicTlasUpdateCount, this.dynamicBlasBuildCommandCount,
             this.dynamicBlasDeferredUpdateCount, this.dynamicMaterialUploadCount, this.dynamicMetadataUploadCount,
-            this.dynamicBlasBatchCount, this.dynamicMaterialBytes);
+            this.dynamicBlasBatchCount, this.dynamicMaterialBytes,
+            this.dynamicInstanceBytes, this.dynamicMetadataBytes);
     }
 
     NativeBuffer scratchBuffer() {
@@ -170,7 +176,8 @@ final class RayTracingDynamicInstances implements AutoCloseable {
     }
 
     record Stats(long tlasUpdates, long blasBuildCommands, long deferredBlasUpdates,
-                 long materialUploads, long metadataUploads, long blasBuildBatches, long materialBytes) {
+                 long materialUploads, long metadataUploads, long blasBuildBatches, long materialBytes,
+                 long instanceBytes, long metadataBytes) {
     }
 
     private static final class DynamicBlasCache implements AutoCloseable {
@@ -359,9 +366,6 @@ final class RayTracingDynamicInstances implements AutoCloseable {
         DynamicInstanceRegistry.Frame dynamicFrame = frame.dynamicFrame();
         DynamicInstanceRegistry.Instance[] instancesBySlot = this.dynamicInstancesBySlotScratch;
         DynamicTlasInstanceWriter.indexInstancesBySlot(dynamicFrame, dynamicSlotCapacity, instancesBySlot);
-        boolean tlasChanged = frame.dynamicFrame().instances().stream()
-            .anyMatch(instance -> instance.historyReset()
-                || !instance.currentTransform().equals(instance.previousTransform()));
         Map<Long, Long> addresses = this.dynamicAddressesScratch;
         Map<Long, Integer> materialBases = this.dynamicMaterialBasesScratch;
         Set<Long> livePlayers = this.livePlayersScratch;
@@ -383,12 +387,13 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                 }
             }
         }
-        // dispatch waits for its previous frame fence before returning, so the previous use is
-        // complete. Stable dynamic frames do not need to map/flush the full material SSBO.
+        // The pass retires its previous frame fence before this update. Stable dynamic frames
+        // do not need to map/flush the full material SSBO.
         boolean materialUploadNeeded = this.dynamicMaterialWritePending
             || hasChangedDynamicMaterials(frame);
         try (NativeBuffer.Mapped mapped = materialUploadNeeded ? materialBuffer.map() : null) {
-            FloatBuffer materials = mapped == null ? null : mapped.buffer().asFloatBuffer();
+            java.nio.IntBuffer materials = mapped == null ? null : mapped.buffer().duplicate()
+                .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
             if (mapped != null) mapped.flushOnlyWrittenRanges();
             for (DynamicEntityGeometry.Instance instance : frame.instances()) {
                 long id = instance.snapshot().identity();
@@ -430,14 +435,12 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                             cached.lastBlasReplacementFrame = dynamicFrameNumber;
                             cacheMap.put(id, cached);
                             historyResetIdentities.add(id);
-                            tlasChanged = true;
                         } else if (cached == null) {
                             cached = dynamicBlasCache.acquire(device, key, dynamicMesh);
                             cached.lastBlasReplacementFrame = dynamicFrameNumber;
                             cacheMap.put(id, cached);
                             dynamicBlas.add(cached);
                             historyResetIdentities.add(id);
-                            tlasChanged = true;
                         } else if (verticesChanged && shouldReplaceDynamicBlas(cached, dynamicFrameNumber)) {
                             // Do not rewrite a BLAS input buffer that is still referenced by
                             // the previous TLAS. Publish a replacement resource and retire
@@ -450,7 +453,6 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                             cacheMap.put(id, cached);
                             cached.lastBlasReplacementFrame = dynamicFrameNumber;
                             historyResetIdentities.add(id);
-                            tlasChanged = true;
                         } else if (verticesChanged) {
                             this.dynamicBlasDeferredUpdateCount++;
                         }
@@ -497,14 +499,12 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                             cached.lastBlasReplacementFrame = dynamicFrameNumber;
                             itemModelBlas.put(id, cached);
                             historyResetIdentities.add(id);
-                            tlasChanged = true;
                         } else if (cached == null) {
                             cached = dynamicBlasCache.acquire(device, key, dynamicMesh);
                             cached.lastBlasReplacementFrame = dynamicFrameNumber;
                             itemModelBlas.put(id, cached);
                             dynamicBlas.add(cached);
                             historyResetIdentities.add(id);
-                            tlasChanged = true;
                         } else if (verticesChanged && shouldReplaceDynamicBlas(cached, dynamicFrameNumber)) {
                             DynamicCachedBlas previous = cached;
                             cached = dynamicBlasCache.replace(device, key, dynamicMesh);
@@ -514,7 +514,6 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                             itemModelBlas.put(id, cached);
                             cached.lastBlasReplacementFrame = dynamicFrameNumber;
                             historyResetIdentities.add(id);
-                            tlasChanged = true;
                         } else if (verticesChanged) {
                             this.dynamicBlasDeferredUpdateCount++;
                         }
@@ -573,7 +572,6 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                 DynamicCachedBlas cached = entry.getValue();
                 dynamicBlas.remove(cached);
                 dynamicBlasCache.release(cached.topologyKey);
-                tlasChanged = true;
                 players.remove();
             }
         }
@@ -584,7 +582,6 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                 DynamicCachedBlas cached = entry.getValue();
                 dynamicBlas.remove(cached);
                 dynamicBlasCache.release(cached.topologyKey);
-                tlasChanged = true;
                 living.remove();
             }
         }
@@ -595,7 +592,6 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                 DynamicCachedBlas cached = entry.getValue();
                 dynamicBlas.remove(cached);
                 dynamicBlasCache.release(cached.topologyKey);
-                tlasChanged = true;
                 blockEntities.remove();
             }
         }
@@ -606,7 +602,6 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                 DynamicCachedBlas cached = entry.getValue();
                 dynamicBlas.remove(cached);
                 dynamicBlasCache.release(cached.topologyKey);
-                tlasChanged = true;
                 items.remove();
             }
         }
@@ -629,19 +624,30 @@ final class RayTracingDynamicInstances implements AutoCloseable {
             scratchBuffer = replacement;
             previousScratch.close();
         }
-        if (tlasChanged || forceInstanceWrite) {
-            if (tlasChanged) {
-                this.dynamicTlasUpdateCount++;
-            }
+        // Compare the actual GPU instance ABI, not current-vs-previous capture transforms.
+        // Replayed captures, metadata-only resets, and absent slots need no redundant TLAS work.
+        ByteBuffer instanceCandidate = ByteBuffer.wrap(this.dynamicInstanceScratch)
+            .order(java.nio.ByteOrder.nativeOrder());
+        DynamicTlasInstanceWriter.write(instanceCandidate, dynamicSlotCapacity, instancesBySlot,
+            addresses, materialBases, fallbackBlasDeviceAddress,
+            (float)geometry.originX, (float)geometry.originY, (float)geometry.originZ);
+        int instanceBytes = dynamicSlotCapacity * DynamicTlasInstanceWriter.INSTANCE_SIZE;
+        var instanceRanges = PackedBufferDelta.ranges(
+            this.dynamicInstancesInitialized ? this.uploadedDynamicInstances : null,
+            this.dynamicInstanceScratch, instanceBytes, DynamicTlasInstanceWriter.INSTANCE_SIZE,
+            forceInstanceWrite);
+        boolean tlasChanged = !instanceRanges.isEmpty();
+        if (tlasChanged) {
             try (NativeBuffer.Mapped mapped = instanceBuffer.map()) {
-                ByteBuffer buffer = mapped.buffer();
-                buffer.position(sectionBlasCount * VkAccelerationStructureInstanceKHR.SIZEOF);
-                mapped.flushOnlyRange((long)sectionBlasCount * VkAccelerationStructureInstanceKHR.SIZEOF,
-                    (long)dynamicSlotCapacity * VkAccelerationStructureInstanceKHR.SIZEOF);
-                DynamicTlasInstanceWriter.write(buffer, dynamicSlotCapacity, instancesBySlot, addresses,
-                    materialBases, fallbackBlasDeviceAddress,
-                    (float)geometry.originX, (float)geometry.originY, (float)geometry.originZ);
+                mapped.flushOnlyWrittenRanges();
+                PackedBufferDelta.write(mapped.buffer(),
+                    Math.multiplyExact(sectionBlasCount, VkAccelerationStructureInstanceKHR.SIZEOF),
+                    this.dynamicInstanceScratch, instanceRanges, mapped::flushOnlyRange);
             }
+            System.arraycopy(this.dynamicInstanceScratch, 0, this.uploadedDynamicInstances, 0, instanceBytes);
+            this.dynamicInstancesInitialized = true;
+            this.dynamicTlasUpdateCount++;
+            for (var range : instanceRanges) this.dynamicInstanceBytes += range.length();
         }
         ByteBuffer metadataCandidate = ByteBuffer.wrap(this.dynamicMotionMetadataScratch)
             .order(java.nio.ByteOrder.nativeOrder());
@@ -650,18 +656,21 @@ final class RayTracingDynamicInstances implements AutoCloseable {
             (float)geometry.originX, (float)geometry.originY, (float)geometry.originZ);
         int metadataByteCount = dynamicSlotCapacity
             * DynamicTlasInstanceWriter.MOTION_METADATA_BYTES_PER_SLOT;
-        boolean metadataChanged = !this.dynamicMotionMetadataInitialized
-            || !java.util.Arrays.equals(this.dynamicMotionMetadataScratch, 0, metadataByteCount,
-                this.uploadedDynamicMotionMetadata, 0, metadataByteCount);
-        if (metadataChanged) {
-            this.dynamicMetadataUploadCount++;
+        var metadataRanges = PackedBufferDelta.ranges(
+            this.dynamicMotionMetadataInitialized ? this.uploadedDynamicMotionMetadata : null,
+            this.dynamicMotionMetadataScratch, metadataByteCount,
+            DynamicTlasInstanceWriter.MOTION_METADATA_BYTES_PER_SLOT, false);
+        if (!metadataRanges.isEmpty()) {
             try (NativeBuffer.Mapped mapped = dynamicMotionMetadataBuffer.map()) {
-                mapped.flushOnlyRange(0, metadataByteCount);
-                mapped.buffer().put(this.dynamicMotionMetadataScratch, 0, metadataByteCount);
+                mapped.flushOnlyWrittenRanges();
+                PackedBufferDelta.write(mapped.buffer(), 0, this.dynamicMotionMetadataScratch,
+                    metadataRanges, mapped::flushOnlyRange);
             }
             System.arraycopy(this.dynamicMotionMetadataScratch, 0,
                 this.uploadedDynamicMotionMetadata, 0, metadataByteCount);
             this.dynamicMotionMetadataInitialized = true;
+            this.dynamicMetadataUploadCount++;
+            for (var range : metadataRanges) this.dynamicMetadataBytes += range.length();
         }
         // Publish exactly the block entities whose geometry reached the TLAS this frame.
         Set<Long> represented = new HashSet<>();

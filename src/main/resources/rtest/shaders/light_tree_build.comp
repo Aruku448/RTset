@@ -12,10 +12,9 @@ void buildNode(uint n, uint node) {
         if (node >= n - 1u) {
             uint packed = node - (n - 1u);
             uint e = tree.values[4] + packed * 16u;
-            vec3 p = vec3(readFloat(e), readFloat(e+1u), readFloat(e+2u));
-            vec3 q = p + vec3(readFloat(e+4u), readFloat(e+5u), readFloat(e+6u));
-            vec3 r = p + vec3(readFloat(e+8u), readFloat(e+9u), readFloat(e+10u));
-            lo = min(p, min(q,r)); hi = max(p, max(q,r)); power = readFloat(e+11u);
+            lo = vec3(readFloat(e), readFloat(e+1u), readFloat(e+2u));
+            hi = vec3(readFloat(e+4u), readFloat(e+5u), readFloat(e+6u));
+            power = readFloat(e+3u);
             tree.values[tree.values[2]+node] = packed | 0x80000000u;
             tree.values[tree.values[7]+packed] = node;
         } else {

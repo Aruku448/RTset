@@ -9,6 +9,7 @@ import static com.rtest.client.RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TR
 
 import com.rtest.client.RayTracingScene.SceneGeometry;
 import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -46,12 +47,19 @@ final class RayTracingMaterialBuffer {
         var destination = mapped.buffer().asIntBuffer();
         destination.put(words, 0, 8);
         mapped.flushOnlyRange(0, 8L * Integer.BYTES);
-        // Header + emitters/material map are the only host inputs. Every node,
-        // forward/reverse pointer and reverse leaf index is written by compute.
+        // Header + section metadata/lookup + pre-built local subtrees are host inputs.
+        // Top-level internal/leaf nodes, forward/reverse pointers and top leaf indices are written by compute.
         int first = words[4], count = words[7] - first;
         destination.position(first);
         destination.put(words, first, count);
         mapped.flushOnlyRange((long)first * Integer.BYTES, (long)count * Integer.BYTES);
+        int localStart = words[7] + words[1];
+        int localCount = words.length - localStart;
+        if (localCount > 0) {
+            destination.position(localStart);
+            destination.put(words, localStart, localCount);
+            mapped.flushOnlyRange((long)localStart * Integer.BYTES, (long)localCount * Integer.BYTES);
+        }
     }
 
     /** Upload only changed 4 KiB pages, after the owning frame fence has retired. */
@@ -63,13 +71,35 @@ final class RayTracingMaterialBuffer {
         final int pageWords = 1024;
         for (int start = 0; start < next.length; start += pageWords) {
             int end = Math.min(next.length, start + pageWords);
-            boolean changed = end > previous.length;
-            for (int i = start; !changed && i < end; i++) changed = next[i] != previous[i];
+            boolean changed = end > previous.length
+                || !java.util.Arrays.equals(previous, start, end, next, start, end);
             if (!changed) continue;
             destination.position(start);
             destination.put(next, start, end - start);
             mapped.flushOnlyRange((long)start * Integer.BYTES, (long)(end - start) * Integer.BYTES);
         }
+    }
+
+    /** Append texture payloads with bulk copies and flush only initialized spans, then the header. */
+    static void writePbrUpdates(NativeBuffer.Mapped mapped,
+                               List<RayTracingPbrMaterials.GpuUpdate> updates, int mapCount) {
+        mapped.flushOnlyWrittenRanges();
+        var destination = mapped.buffer().asIntBuffer();
+        for (var update : updates) {
+            writePbrWords(mapped, destination, update.metadataOffset(), update.metadata());
+            writePbrWords(mapped, destination, update.normalOffset(), update.normalPixels());
+            writePbrWords(mapped, destination, update.specularOffset(), update.specularPixels());
+        }
+        mapped.flushOnlyRange(0, Integer.BYTES);
+        destination.put(0, mapCount);
+    }
+
+    private static void writePbrWords(NativeBuffer.Mapped mapped, java.nio.IntBuffer destination,
+                                      int offset, int[] words) {
+        if (words == null || words.length == 0) return;
+        // Range validation and registration precede the write, including exceptional exits.
+        mapped.flushOnlyRange((long)offset * Integer.BYTES, (long)words.length * Integer.BYTES);
+        destination.put(offset, words);
     }
 
     private RayTracingMaterialBuffer() {
@@ -79,7 +109,7 @@ final class RayTracingMaterialBuffer {
         return ((long)geometry.materialLayout.highWaterTriangle()
                 + DYNAMIC_PLACEHOLDER_TRIANGLES + DYNAMIC_ITEM_MATERIAL_TRIANGLES
                 + (long)capacity * DYNAMIC_SLOT_MATERIAL_TRIANGLES)
-            * MATERIAL_FLOATS_PER_TRIANGLE;
+            * MaterialPalette.GPU_INTS_PER_TRIANGLE;
     }
 
     /** Dynamic instance materials follow the reserved static span, not just live triangle count. */
@@ -137,18 +167,20 @@ final class RayTracingMaterialBuffer {
         SceneGeometry comparison = restorePrevious ? next : previous;
         Map<SectionKey, SceneGeometry.SectionGeometry> comparisonSections = sectionsByKey(comparison.sections);
         mapped.flushOnlyWrittenRanges();
-        FloatBuffer destination = mapped.buffer().asFloatBuffer();
+        IntBuffer destination = mapped.buffer().duplicate()
+            .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
         for (SceneGeometry.SectionGeometry section : source.sections) {
             SceneGeometry.SectionGeometry old = comparisonSections.get(SectionKey.of(section));
             int targetTriangle = source.materialLayout.baseTriangle(section);
             boolean sameContentsAtSameAddress = old == section
                 && comparison.materialLayout.baseTriangle(old) == targetTriangle;
             if (sameContentsAtSameAddress) continue;
-            long byteOffset = (long)targetTriangle * MATERIAL_FLOATS_PER_TRIANGLE * Float.BYTES;
-            long byteLength = (long)section.materialData.length * Float.BYTES;
+            int[] compact = section.compactMaterialData();
+            long byteOffset = (long)targetTriangle * MaterialPalette.GPU_INTS_PER_TRIANGLE * Integer.BYTES;
+            long byteLength = (long)compact.length * Integer.BYTES;
             mapped.flushOnlyRange(byteOffset, byteLength);
-            destination.position(Math.multiplyExact(targetTriangle, MATERIAL_FLOATS_PER_TRIANGLE));
-            destination.put(section.materialData);
+            destination.position(Math.multiplyExact(targetTriangle, MaterialPalette.GPU_INTS_PER_TRIANGLE));
+            destination.put(compact);
         }
         // Include shared placeholder writes in the visibility flush, including rollback.
         if (source.materialLayout.highWaterTriangle() != comparison.materialLayout.highWaterTriangle()) {
@@ -166,7 +198,8 @@ final class RayTracingMaterialBuffer {
         NativeBuffer buffer, SceneGeometry geometry, int capacity, boolean clearDynamicSlots
     ) {
         try (NativeBuffer.Mapped mapped = buffer.map()) {
-            FloatBuffer destination = mapped.buffer().asFloatBuffer();
+            IntBuffer destination = mapped.buffer().duplicate()
+                .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
             mapped.flushOnlyWrittenRanges();
             writeAllStatic(mapped, destination, geometry);
             if (clearDynamicSlots) clearDynamicSlots(mapped, destination, dynamicMaterialBase(geometry), capacity);
@@ -176,45 +209,51 @@ final class RayTracingMaterialBuffer {
     /** Restores the old static snapshot after a failed in-place publication. */
     static void restoreStaticMaterialData(NativeBuffer buffer, SceneGeometry geometry) {
         try (NativeBuffer.Mapped mapped = buffer.map()) {
+            IntBuffer destination = mapped.buffer().duplicate()
+                .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
             mapped.flushOnlyWrittenRanges();
-            writeAllStatic(mapped, mapped.buffer().asFloatBuffer(), geometry);
+            writeAllStatic(mapped, destination, geometry);
         }
     }
 
     static void clearDynamicMaterialSlots(NativeBuffer buffer, SceneGeometry geometry, int capacity) {
         try (NativeBuffer.Mapped mapped = buffer.map()) {
-            FloatBuffer destination = mapped.buffer().asFloatBuffer();
+            IntBuffer destination = mapped.buffer().duplicate()
+                .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
             mapped.flushOnlyWrittenRanges();
             clearDynamicSlots(mapped, destination, dynamicMaterialBase(geometry), capacity);
         }
     }
 
-    private static void writeAllStatic(NativeBuffer.Mapped mapped, FloatBuffer destination, SceneGeometry geometry) {
+    private static void writeAllStatic(NativeBuffer.Mapped mapped, IntBuffer destination, SceneGeometry geometry) {
         for (SceneGeometry.SectionGeometry section : geometry.sections) {
             int base = geometry.materialLayout.baseTriangle(section);
-            mapped.flushOnlyRange((long)base * MATERIAL_FLOATS_PER_TRIANGLE * Float.BYTES,
-                (long)section.materialData.length * Float.BYTES);
-            destination.position(Math.multiplyExact(base, MATERIAL_FLOATS_PER_TRIANGLE));
-            destination.put(section.materialData);
+            int[] compact = section.compactMaterialData();
+            mapped.flushOnlyRange((long)base * MaterialPalette.GPU_INTS_PER_TRIANGLE * Integer.BYTES,
+                (long)compact.length * Integer.BYTES);
+            destination.position(Math.multiplyExact(base, MaterialPalette.GPU_INTS_PER_TRIANGLE));
+            destination.put(compact);
         }
         writePlaceholders(mapped, destination, geometry.materialLayout.highWaterTriangle());
     }
 
-    private static void writePlaceholders(NativeBuffer.Mapped mapped, FloatBuffer destination, int staticHighWater) {
-        mapped.flushOnlyRange((long)staticHighWater * MATERIAL_FLOATS_PER_TRIANGLE * Float.BYTES,
-            (long)(DYNAMIC_PLAYER_PLACEHOLDER_MATERIAL.length + DYNAMIC_ITEM_PLACEHOLDER_MATERIAL.length) * Float.BYTES);
-        destination.position(Math.multiplyExact(staticHighWater, MATERIAL_FLOATS_PER_TRIANGLE));
-        destination.put(DYNAMIC_PLAYER_PLACEHOLDER_MATERIAL);
-        destination.put(DYNAMIC_ITEM_PLACEHOLDER_MATERIAL);
+    private static void writePlaceholders(NativeBuffer.Mapped mapped, IntBuffer destination, int staticHighWater) {
+        int[] playerCompact = MaterialPalette.global().packSection(DYNAMIC_PLAYER_PLACEHOLDER_MATERIAL);
+        int[] itemCompact = MaterialPalette.global().packSection(DYNAMIC_ITEM_PLACEHOLDER_MATERIAL);
+        mapped.flushOnlyRange((long)staticHighWater * MaterialPalette.GPU_INTS_PER_TRIANGLE * Integer.BYTES,
+            (long)(playerCompact.length + itemCompact.length) * Integer.BYTES);
+        destination.position(Math.multiplyExact(staticHighWater, MaterialPalette.GPU_INTS_PER_TRIANGLE));
+        destination.put(playerCompact);
+        destination.put(itemCompact);
     }
 
-    private static void clearDynamicSlots(NativeBuffer.Mapped mapped, FloatBuffer destination, long dynamicBase, int capacity) {
-        int dynamicStart = Math.toIntExact(Math.multiplyExact(dynamicBase, MATERIAL_FLOATS_PER_TRIANGLE));
-        int floatCount = Math.multiplyExact(
-            Math.multiplyExact(capacity, DYNAMIC_SLOT_MATERIAL_TRIANGLES), MATERIAL_FLOATS_PER_TRIANGLE);
-        if (floatCount > 0) mapped.flushOnlyRange((long)dynamicStart * Float.BYTES, (long)floatCount * Float.BYTES);
+    private static void clearDynamicSlots(NativeBuffer.Mapped mapped, IntBuffer destination, long dynamicBase, int capacity) {
+        int dynamicStart = Math.toIntExact(Math.multiplyExact(dynamicBase, MaterialPalette.GPU_INTS_PER_TRIANGLE));
+        int intCount = Math.multiplyExact(
+            Math.multiplyExact(capacity, DYNAMIC_SLOT_MATERIAL_TRIANGLES), MaterialPalette.GPU_INTS_PER_TRIANGLE);
+        if (intCount > 0) mapped.flushOnlyRange((long)dynamicStart * Integer.BYTES, (long)intCount * Integer.BYTES);
         destination.position(dynamicStart);
-        for (int index = 0; index < floatCount; index++) destination.put(0.0F);
+        for (int index = 0; index < intCount; index++) destination.put(0);
     }
 
     private static Map<SectionKey, SceneGeometry.SectionGeometry> sectionsByKey(

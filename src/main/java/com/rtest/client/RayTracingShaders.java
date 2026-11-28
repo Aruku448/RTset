@@ -17,6 +17,7 @@ final class RayTracingShaders {
     static final String PBR_FUNCTIONS = RayTracingShaderCommon.PBR_FUNCTIONS;
     static final String PLAYER_SKIN_FUNCTIONS = RayTracingShaderCommon.PLAYER_SKIN_FUNCTIONS;
     static final String RAYGEN_SHADER = RayTracingShaderRaygen.RAYGEN_SHADER;
+    static final String PRIMARY_RAYGEN_SHADER = RayTracingShaderRaygen.PRIMARY_RAYGEN_SHADER;
     static final String MISS_SHADER = RayTracingShaderStages.MISS_SHADER;
     static final String CLOSEST_HIT_SHADER = RayTracingShaderStages.CLOSEST_HIT_SHADER;
     static final String SHADOW_MISS_SHADER = RayTracingShaderStages.SHADOW_MISS_SHADER;

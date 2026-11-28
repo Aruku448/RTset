@@ -75,10 +75,25 @@ public final class RayTracingTerrainProxyStore implements AutoCloseable {
             this.contentFingerprint = fingerprint(this.vertices, this.materialData);
         }
 
+        private OpaqueNodeMesh(float[] vertices, float[] materialData, long contentFingerprint) {
+            validateOpaque(vertices, materialData);
+            this.vertices = vertices;
+            this.materialData = materialData;
+            this.contentFingerprint = contentFingerprint;
+        }
+
         /** Converts an already reduced terrain mesh without retaining the mutable source object. */
         public static OpaqueNodeMesh from(RayTracingTerrainLod.Mesh mesh) {
             Objects.requireNonNull(mesh, "mesh");
-            return new OpaqueNodeMesh(mesh.vertices(), mesh.materialData());
+            return new OpaqueNodeMesh(mesh.rawVertices(), mesh.rawMaterialData(), mesh.fingerprint());
+        }
+
+        float[] rawVertices() {
+            return vertices;
+        }
+
+        float[] rawMaterialData() {
+            return materialData;
         }
 
         public float[] vertices() {
@@ -306,6 +321,12 @@ public final class RayTracingTerrainProxyStore implements AutoCloseable {
     public int size() {
         synchronized (lock) {
             return entries.size();
+        }
+    }
+
+    public long revision() {
+        synchronized (lock) {
+            return revision;
         }
     }
 

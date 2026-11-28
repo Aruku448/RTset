@@ -35,7 +35,7 @@ public final class RtCaptureSchedulingTest {
         require(probe, "completedBuild.level() == capturedLevel");
         require(probe, "completedBuild.geometry().renderDistanceChunks == renderDistanceChunks");
         require(probe, "awaitGeometryFuture(fullBuild);");
-        require(probe, "if (sceneDirty || fullCaptureRequested || pendingFullGeometryBuild != null");
+        require(probe, "&& (sceneDirty || fullCaptureRequested || pendingFullGeometryBuild != null)");
         System.out.println("RT dirty-batch scheduling regression passed (not live capture-latency measurement)");
     }
 

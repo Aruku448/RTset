@@ -13,25 +13,30 @@ Minecraft 26.2，NeoForge 26.2.0.84，Java 25。使用仓库 Gradle wrapper。Vu
 | 区域 | 入口 | 责任 |
 |---|---|---|
 | Mod/config | `RTest.java`, `RayTracingClientConfig.java` | 注册与客户端参数；默认值在配置源码 |
-| 生命周期/捕获 | `RayTracingProbe.java`, `RayTracingScene.java` | 启停、可见 Section、增量捕获与发布协调 |
-| 地形 LOD | `RayTracingTerrainLod.java`, `RayTracingTerrainLodScheduler.java`, `RayTracingTerrainProxyStore.java` | 构建/调度代理几何和选择；能力开关及限制以实现为准 |
+| 生命周期/捕获 | `RayTracingProbe.java`, `RayTracingScene.java`, `RtPlatformHooks.java`, `NeoForgeRayTracingHooks.java` | 启停、Loader 无关 SPI、可见 Section、多线程捕获与发布协调 |
+| 地形 LOD / Rust | `RayTracingTerrainLod.java`, `RayTracingTerrainLodScheduler.java`, `RayTracingTerrainProxyStore.java`, `NativeSceneBridge.java`, `NativeVoxelLodBuilder.java`, `SaveRegionLodLoader.java`, `MultiplayerLodCache.java`, `LoadedWorldMeshService.java`, `native/scene/` | 构建/调度代理几何、Rust 并行 `.mca` 读取与 Binary Greedy Meshing 体素 LOD、本地 `.lod` 区域缓存 |
 | 动态几何 | `DynamicEntityGeometry.java`, `DynamicInstanceRegistry.java`, `DynamicTlasInstanceWriter.java` | 快照、admission、实例身份与 TLAS 数据 |
 | RT/Vulkan | `RayTracingVulkanPass.java`, `VulkanAccelerationResources.java` | Vulkan 资源、pipeline、dispatch、同步和清理 |
+| 增量上传 | `RayTracingMaterialBuffer.java`, `PackedBufferDelta.java`, `DynamicMaterialDelta.java` | 材质/PBR 写入、实例与运动数据精确差分；上传进度仅代表已完成的写入 |
 | Shader | `RayTracingShaders.java`, `RayTracingShaderRaygen.java` | RT shader 组装与路径主循环；BSDF、相机段大气输运、发光体逻辑分别在 `RayTracingShaderBsdf`、`RayTracingShaderAtmosphereTransport`、`RayTracingShaderEmitters`；compute shader 在 `src/main/resources` |
 | Denoise/upscale | `fsr/NrdDenoiser.java`, `fsr/RtestFsr3.java`, `fsr/RtestFsr3Upscaler.java`, `fsr/DlssReconstruction.java` | NRD、FSR3 与 DLSS/RR；模式见 `RtestDenoiserMode` / `RtestUpscalerMode` |
 | 后处理 | `fsr/RtestPostProcessing.java` | 参考 Sundial 的独立后处理；不是已删除的 Sundial 降噪器 |
+| 体积云 | `fsr/CloudVolumePass.java`, `resources/rtest/shaders/cloud_*.comp` | 半分辨率积云 march，在 NRD 之后、上采样之前合成；噪声资产由 `tools/gen_cloud_noise.py` 生成 |
 | ReSTIR | `RayTracingRestirShader.java`, `RestirLayout.java`, `RayTracingShaderRaygen.java` | DI reservoir、随机 tape 后缀 replay 与 gather |
 | Sodium bridge | `SodiumTerrainMeshCache.java`, `mixin/sodium/` | 可选 Sodium 地形捕获；版本门控与回退见兼容记录 |
 | Render hooks | `src/main/java/com/rtest/mixin/` | Minecraft/NeoForge seam；修改前核对目标方法调用时序 |
 
 ## 渲染概览
 
-1. F8 请求启用/停用。Probe 收集原生可见场景数据，并分帧处理需要的捕获工作。
-2. 静态地形/材质与动态实例数据提交给 RT pass；场景、视距和 LOD 更新按实现接受并发布。
-3. RT 输出进入 NRD 或原始路径，再进入所选 FSR3 / DLSS 重建；DLSS RR 替代 NRD。大气合成与后处理的具体先后顺序以 `RtestFsr3` 为准。
-4. 原生后续阶段继续负责未替换的内容，包括手部与 UI。对象无法进入动态 RT 时由其 raster fallback 策略处理。
+1. F8 请求启用/停用。`RtPlatformHooks` 与 `NeoForgeRayTracingHooks` 解耦生命周期；Probe 采集可见场景快照，交由多线程 Worker 与 `LoadedWorldMeshService` 并发构建。
+2. 远景 LOD 由 Rust `native/scene`（`SaveRegionLodLoader` 并行读取 `.mca` + `rtest_lod_cache/*.lod` 区域缓存 + Binary Greedy Meshing）与 `MultiplayerLodCache` 提供，按 `128³` Region 合并提交至 `RayTracingVulkanPass` 构建 BLAS/TLAS。
+3. 静态地形/材质与动态实例数据提交给 RT pass；场景、视距和 LOD 更新按实现接受并发布。
+4. RT 输出进入 NRD 或原始路径；随后可选体云 march/合成，再进入所选 FSR3 / DLSS 重建（DLSS RR 替代 NRD）。大气合成、云与后处理的具体先后顺序以 `RtestFsr3` 为准。
+5. 原生后续阶段继续负责未替换的内容，包括手部与 UI。对象无法进入动态 RT 时由其 raster fallback 策略处理。
 
 细节随代码变化；不要从本页推导 descriptor binding、buffer stride、具体模型白名单或帧预算。
+
+原生 Linux FSR 4 与漫反射光线采样密度见 [集成记录](fsr4-ray-resolution-plan.md)。体积云的接入范围、许可边界与未验证项见 [阶段记录](cloud-volume-integration-2026-11-22.md)。
 
 ## 修改与核对
 

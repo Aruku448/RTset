@@ -30,7 +30,8 @@ final class RayTracingShaderRaygen {
             }
             layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
             layout(set = 0, binding = 1, std430) buffer Result { uint pixels[]; } result;
-            layout(set = 0, binding = 3, std430) readonly buffer Materials { vec4 entries[]; } materials;
+            layout(set = 0, binding = 3, std430) readonly buffer Materials { uvec4 entries[]; } materials;
+            layout(set = 0, binding = 46, std430) readonly buffer MaterialPalette { vec4 entries[]; } materialPalette;
             layout(set = 0, binding = 4) uniform sampler2D blockAtlas;
             // The light tree is evaluated in raygen, so it needs the same packed PBR companion
             // textures that closest-hit uses when it resolves authored emission. Keeping this
@@ -87,6 +88,9 @@ final class RayTracingShaderRaygen {
             layout(set = 0, binding = 24, rgba32f) uniform writeonly image2D nrdPrimaryPosition;
             layout(set = 0, binding = 25, rgba16f) uniform writeonly image2D nrdSpecularMaterial;
             layout(set = 0, binding = 19, std430) readonly buffer DynamicMotionMetadata { vec4 values[]; } dynamicMotion;
+            #ifdef RTEST_PRIMARY_CACHED
+            layout(set = 0, binding = 44, std430) readonly buffer PrimaryCache { uvec4 values[]; } primaryCache;
+            #endif
 
             ivec2 materialCutoutTexel(vec2 uv, ivec2 size) {
                 return clamp(ivec2(floor(uv * vec2(size))), ivec2(0), size - ivec2(1));
@@ -340,6 +344,7 @@ final class RayTracingShaderRaygen {
                 result.pathIndex = pathIndex;
                 return result;
             }
+
             vec3 sampleCosineHemisphere(vec3 normal, vec2 sampleValue) {
                 float phi = 6.28318530718 * sampleValue.x;
                 float cosTheta = sqrt(1.0 - sampleValue.y);
@@ -445,6 +450,7 @@ final class RayTracingShaderRaygen {
                 int spectralChannel = -1;
                 bool spectralMasked = false;
                 float mediumIor = cameraInWater ? 1.333 : 1.0;
+                float etaScale = 1.0;
                 vec3 primaryPosition = vec3(0.0);
                 vec3 primaryBaseColor = vec3(0.0);
                 vec4 primaryLocalPosition = vec4(0.0);
@@ -519,6 +525,7 @@ final class RayTracingShaderRaygen {
                     spectralChannel = restirPrefixState.spectralChannel;
                     spectralMasked = restirPrefixState.spectralMasked;
                     mediumIor = restirPrefixState.mediumIor;
+                    etaScale = restirPrefixState.etaScale;
                     primaryPosition = restirPrefixState.primaryPosition;
                     primaryBaseColor = restirPrefixState.primaryBaseColor;
                     primaryLocalPosition = restirPrefixState.primaryLocalPosition;
@@ -577,6 +584,7 @@ final class RayTracingShaderRaygen {
                         restirPrefixState.spectralChannel = spectralChannel;
                         restirPrefixState.spectralMasked = spectralMasked;
                         restirPrefixState.mediumIor = mediumIor;
+                        restirPrefixState.etaScale = etaScale;
                         restirPrefixState.primaryPosition = primaryPosition;
                         restirPrefixState.primaryBaseColor = primaryBaseColor;
                         restirPrefixState.primaryLocalPosition = primaryLocalPosition;
@@ -635,6 +643,20 @@ final class RayTracingShaderRaygen {
                             && restirPrefixStateReady) {
                         pathPayload = restirPrefixHit;
                     } else {
+                    #ifdef RTEST_PRIMARY_CACHED
+                    if (bounce == 0) {
+                        uint cacheBase = pixelIndex * 6u;
+                        pathPosition = uintBitsToFloat(primaryCache.values[cacheBase]);
+                        pathNormal = uintBitsToFloat(primaryCache.values[cacheBase + 1u]);
+                        pathBaseColorRoughness = uintBitsToFloat(primaryCache.values[cacheBase + 2u]);
+                        pathMaterial = uintBitsToFloat(primaryCache.values[cacheBase + 3u]);
+                        pathOpticalLighting = uintBitsToFloat(primaryCache.values[cacheBase + 4u]);
+                        uvec4 meta = primaryCache.values[cacheBase + 5u];
+                        pathDynamicSlot = meta.x;
+                        pathEmitterIndex = meta.y;
+                        pathLocalPosition = vec4(0.0, 0.0, 0.0, uintBitsToFloat(meta.z));
+                    } else {
+                    #endif
                     traceRayEXT(
                         topLevelAS,
                         0,
@@ -648,6 +670,9 @@ final class RayTracingShaderRaygen {
                         camera.sun.w,
                         0
                     );
+                    #ifdef RTEST_PRIMARY_CACHED
+                    }
+                    #endif
                         if (restirSuffixActive && bounce == 0) {
                             restirCameraHit = pathPayload;
                             restirCameraHitReady = true;
@@ -936,11 +961,18 @@ final class RayTracingShaderRaygen {
                         }
                         // Average transported RGB radiance, not a scalar or a blurred shadow mask.
                         vec3 shadowFactor = mix(vec3(1.0), shadowTransmittance, camera.settings.y);
+                        float surfaceCloudShadow = 1.0;
+                        #ifdef RTEST_ATMOSPHERE_LUT
+                        if (physicalAtmosphereEnabled()) {
+                            surfaceCloudShadow = mix(1.0, physicalCloudShadow(pathPosition.xyz, sampledSunDirection, camera.origin.xyz), 0.72);
+                        }
+                        #endif
+                        shadowFactor *= surfaceCloudShadow;
                         bool sampleSunDynamic = shadowDynamicOccluder != 0u;
                         sunDynamicOccluder = sunDynamicOccluder || sampleSunDynamic;
                         vec3 sunStaticVisibility = staticShadowVisibility(pathPosition.xyz + normal *
                             (vegetationKind > 0.0 && dot(normal, sampledSunDirection) < 0.0 ? -0.002 : 0.002),
-                            sampledSunDirection, camera.sun.w, sampleSunDynamic, shadowFactor);
+                            sampledSunDirection, camera.sun.w, sampleSunDynamic, shadowFactor) * surfaceCloudShadow;
                         // Preserve the signed static baseline, including colored transmission.
                         if (!emitterTransportRequired(shadowFactor, sunStaticVisibility)) continue;
                         BsdfValue sunBsdf = evaluateBsdf(normal, viewDirection, sampledSunDirection, baseColor,
@@ -1046,6 +1078,7 @@ final class RayTracingShaderRaygen {
                     restirDirectEligible = bounce == 0 && !transmission
                         && pathDynamicSlot == 0xffffffffu && roughness > 0.0;
                     bool areaNeeEnabled = !transmission;
+                    if (bounce >= 2) areaNeeEnabled = false;
                     bool skyNeeEnabled = bounce == 0 && !transmission;
                     if (areaNeeEnabled) {
                         AreaDirectSplit areaDirect;
@@ -1239,10 +1272,14 @@ final class RayTracingShaderRaygen {
                             spectralMasked = true;
                         }
                         if (interfaceEntering) {
+                            float relEta = max(mediumIor, 1.0) / max(ior, 1.0);
+                            etaScale *= relEta * relEta;
                             mediumAbsorption = max(pathOpticalLighting.yzw, vec3(0.0));
                             mediumIor = ior;
                             insideMedium = true;
                         } else {
+                            float relEta = max(mediumIor, 1.0);
+                            etaScale *= relEta * relEta;
                             mediumAbsorption = vec3(0.0);
                             mediumIor = 1.0;
                             insideMedium = false;
@@ -1298,16 +1335,28 @@ final class RayTracingShaderRaygen {
                         primarySpecularGuide = !primaryDiffuseGuide;
                     }
                     if (all(equal(throughput, vec3(0.0)))) break;
-                    // RR follows emission, direct NEE, and BSDF scatter. It uses scatter beta, not
-                    // pre-scatter albedo; medium attenuation is already part of the current beta.
+                    // Thin primary diffuse proposals only. Weight surviving paths by the inverse
+                    // selection probability so thinning does not darken the expected lighting.
+                    uint giSamples = uint(camera.up.w);
+                    if (bounce == 0 && primaryDiffuseGuide && !transmission && !restirSuffixActive
+                            && camera.parameters.z == 0.0 && (giSamples >= 1u && giSamples <= 4u || giSamples == 6u)) {
+                        uint selector = primeHash32(primeSampleBaseSeed(sampleBase) ^ 0x3f84d5b5u);
+                        if ((selector & 7u) >= giSamples) break;
+                        throughput *= 8.0 / float(giSamples);
+                    }
+                    // RR follows emission, direct NEE, and BSDF scatter.
+                    // Prime-style square-root Russian Roulette with IOR-squared eta compensation.
+                    // p <= 0 terminates immediately; p >= 1 survives without RNG variance.
                     if (bounce > 0) {
-                        float betaLuminance = dot(max(throughput, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-                        float survivalProbability = clamp(betaLuminance, 0.05, 0.95);
-                        if (!(betaLuminance > 0.0)) survivalProbability = 0.05;
-                        float rouletteSample = primeSobolSample1D(
-                            sampleBase, PRIME_SAMPLE_EFFECT_RUSSIAN_ROULETTE, uint(bounce));
-                        if (rouletteSample > survivalProbability) break;
-                        throughput /= survivalProbability;
+                        float rrMetric = max(throughput.r, max(throughput.g, throughput.b)) * etaScale;
+                        float survivalProbability = sqrt(clamp(rrMetric, 0.0, 1.0));
+                        if (!(survivalProbability > 0.0)) break;
+                        if (survivalProbability < 1.0) {
+                            float rouletteSample = primeSobolSample1D(
+                                sampleBase, PRIME_SAMPLE_EFFECT_RUSSIAN_ROULETTE, uint(bounce));
+                            if (rouletteSample >= survivalProbability) break;
+                            throughput /= survivalProbability;
+                        }
                     }
                     previousSurfaceNormal = normal;
                     vec3 offsetNormal = dot(rayDirection, normal) >= 0.0 ? normal : -normal;
@@ -1742,6 +1791,9 @@ final class RayTracingShaderRaygen {
                 }
                 ivec2 outputPixel = ivec2(gl_LaunchIDEXT.xy);
                 imageStore(fsrSceneColor, outputPixel, vec4(outputRadiance, 1.0));
+                #ifdef RTEST_PRIMARY_CACHED
+                uint primaryDynamicFlags = primaryCache.values[pixelIndex * 6u + 5u].w;
+                #else
                 vec2 currentUv = (vec2(gl_LaunchIDEXT.xy) + vec2(0.5)) / vec2(gl_LaunchSizeEXT.xy);
                 vec2 motion = vec2(0.0);
                 uint primaryDynamicFlags = 0u;
@@ -1785,16 +1837,18 @@ final class RayTracingShaderRaygen {
                         motion = previousNdc * 0.5 + 0.5 - currentUv;
                     }
                 }
+                imageStore(fsrMotion, outputPixel, vec4(motion, 0.0, 0.0));
+                imageStore(fsrDepth, outputPixel, vec4(depthValue, 0.0, 0.0, 0.0));
+                #endif
                 float reactive = (skySunDiskHit || atmosphereApplied
                         || pathContainsDynamicModel || primaryMaterial.w > 0.5 || (primaryDynamicFlags & 16u) != 0u)
                     ? 1.0 : 0.0;
                 float transparency = (primaryMaterial.w > 0.5 || (primaryDynamicFlags & 4u) != 0u)
                     ? 1.0 : 0.0;
-                imageStore(fsrMotion, outputPixel, vec4(motion, 0.0, 0.0));
-                imageStore(fsrDepth, outputPixel, vec4(depthValue, 0.0, 0.0, 0.0));
                 // Frame-uniform mode: -1=off, 1=NRD, 2=DLSS RR. Do not generate
                 // eleven unconsumed guide images while NRD is disabled.
                 if (camera.dynamicParameters.w >= 0.0) {
+                #ifndef RTEST_PRIMARY_CACHED
                 vec3 nrdNormal = primaryHit ? normalize(primaryNormal) : vec3(0.0, 0.0, 1.0);
                 vec3 octNormal = nrdNormal / max(abs(nrdNormal.x) + abs(nrdNormal.y)
                     + abs(nrdNormal.z), 1.0e-6);
@@ -1806,6 +1860,7 @@ final class RayTracingShaderRaygen {
                     ? -max(primaryRoughness, 1.5 / 512.0)
                     : max(primaryRoughness, 1.5 / 512.0);
                 packedNormal.z = signedRoughness * 0.5 + 0.5;
+                #endif
                 // Unsampled lobes stay at zero. Camera distance is viewZ, not path hit distance;
                 // secondary environment misses retain the 64-block sentinel assigned above.
                 float diffuseSignalDistance = diffuseHitDistance;
@@ -1851,6 +1906,7 @@ final class RayTracingShaderRaygen {
                     vec4(nrdDiffuseRadiance, diffuseGeneratorHitDistance));
                 imageStore(nrdNoisySpecular, outputPixel,
                     vec4(nrdSpecularRadiance, specularGeneratorHitDistance));
+                #ifndef RTEST_PRIMARY_CACHED
                 imageStore(nrdNormalRoughness, outputPixel,
                     vec4(packedNormal, 0.0));
                 float nrdViewZValue = primaryHit
@@ -1863,14 +1919,12 @@ final class RayTracingShaderRaygen {
                 imageStore(nrdPrimaryPosition, outputPixel, vec4(
                     primaryHit ? primaryRayDirection * primaryHitDistance : vec3(0.0),
                     uintBitsToFloat(packHalf2x16(vec2(primaryMaterial.x, primaryMaterial.z)))));
+                imageStore(nrdMaterial, outputPixel,
+                    vec4(primaryBaseColor, primaryHit ? primaryRoughness : -1.0));
+                #endif
                 uint nrdMaterialFlags = (primaryMaterial.w > 0.5 ? 4u : 0u)
                     | (primaryDynamicSlot != 0xffffffffu ? 256u : 0u)
                     | (pathContainsDynamicModel && (uint(camera.pbrParallaxSettings.w + 0.5) & 32u) == 0u ? 512u : 0u);
-                // Transparent continuation is classified as NRD specular by the preparation pass;
-                // keep the primary material valid so its color-filtered path can accumulate in the
-                // same temporal history instead of falling back to the noisy raw image.
-                imageStore(nrdMaterial, outputPixel,
-                    vec4(primaryBaseColor, primaryHit ? primaryRoughness : -1.0));
                 imageStore(nrdSpecularMaterial, outputPixel,
                     vec4(primaryNormal, float(nrdMaterialFlags)));
                 // Reuse DirectDiffuse for the signed current-frame entity visibility residual.
@@ -1893,4 +1947,188 @@ final class RayTracingShaderRaygen {
             }
             // RESTIR_MAIN
             """);
+
+    /**
+     * Stage-1 primary-only raygen shader (Prime PT primary_cache split).
+     * Traces only the camera ray, stores primary hit payload to binding 44, and writes
+     * motion/depth/primary NRD guides so the secondary PT shader drops those live registers.
+     */
+    static final String PRIMARY_RAYGEN_SHADER = """
+            #version 460
+            #extension GL_EXT_ray_tracing : require
+            layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+            layout(set = 0, binding = 2, std140) uniform Camera {
+                vec4 origin;
+                vec4 forward;
+                vec4 right;
+                vec4 up;
+                vec4 parameters;
+                vec4 sun;
+                vec4 settings;
+                vec4 environment;
+                vec4 random;
+                vec4 previousOrigin;
+                vec4 previousForward;
+                vec4 previousRight;
+                vec4 previousUp;
+                vec4 previousParameters;
+                vec4 jitter;
+                vec4 environmentState;
+                vec4 dynamicParameters;
+                vec4 pbrSettings;
+                vec4 pbrParallaxSettings;
+            } camera;
+            layout(set = 0, binding = 8, rg16f) uniform writeonly image2D fsrMotion;
+            layout(set = 0, binding = 9, r32f) uniform writeonly image2D fsrDepth;
+            layout(set = 0, binding = 14, rgb10_a2) uniform writeonly image2D nrdNormalRoughness;
+            layout(set = 0, binding = 15, r32f) uniform writeonly image2D nrdViewZ;
+            layout(set = 0, binding = 16, rgba16f) uniform writeonly image2D nrdMotion;
+            layout(set = 0, binding = 19, std430) readonly buffer DynamicMotionMetadata { vec4 values[]; } dynamicMotion;
+            layout(set = 0, binding = 20, rgba16f) uniform writeonly image2D nrdMaterial;
+            layout(set = 0, binding = 24, rgba32f) uniform writeonly image2D nrdPrimaryPosition;
+            layout(set = 0, binding = 44, std430) writeonly buffer PrimaryCache { uvec4 values[]; } primaryCache;
+
+            struct PathPayload {
+                vec4 position;
+                vec4 normal;
+                vec4 baseColorRoughness;
+                vec4 material;
+                vec4 opticalLighting;
+                vec4 localPosition;
+                uint dynamicSlot;
+                uint emitterIndex;
+            };
+            layout(location = 0) rayPayloadEXT PathPayload pathPayload;
+
+            const uint PRIMARY_RAY_MASK = 0x3fu;
+
+            void main() {
+                uint pixelIndex = gl_LaunchIDEXT.x + gl_LaunchSizeEXT.x * gl_LaunchIDEXT.y;
+                vec2 jitteredPixel = vec2(gl_LaunchIDEXT.xy) + vec2(0.5) + camera.jitter.xy;
+                vec2 pixel = jitteredPixel / vec2(gl_LaunchSizeEXT.xy);
+                vec2 ndc = pixel * 2.0 - 1.0;
+                vec3 rayDirection = normalize(
+                    camera.forward.xyz
+                        + camera.right.xyz * (ndc.x * camera.parameters.x * camera.parameters.y)
+                        + camera.up.xyz * (ndc.y * camera.parameters.x)
+                );
+                vec3 rayOrigin = camera.origin.xyz;
+
+                pathPayload.position = vec4(0.0);
+                pathPayload.localPosition = vec4(0.0);
+                pathPayload.dynamicSlot = 0xffffffffu;
+                pathPayload.emitterIndex = 0xffffffffu;
+                pathPayload.normal = vec4(0.0);
+                pathPayload.baseColorRoughness = vec4(0.0);
+                pathPayload.material = vec4(0.0);
+                pathPayload.opticalLighting = vec4(0.0);
+
+                traceRayEXT(
+                    topLevelAS,
+                    0,
+                    PRIMARY_RAY_MASK,
+                    0,
+                    0,
+                    0,
+                    rayOrigin,
+                    0.001,
+                    rayDirection,
+                    camera.sun.w,
+                    0
+                );
+
+                bool primaryHit = pathPayload.position.w >= 0.5;
+                vec3 primaryPosition = pathPayload.position.xyz;
+                uint primaryDynamicSlot = pathPayload.dynamicSlot;
+                vec3 primaryNormal = primaryHit ? normalize(pathPayload.normal.xyz) : vec3(0.0, 0.0, 1.0);
+                vec3 primaryBaseColor = max(pathPayload.baseColorRoughness.rgb, vec3(0.0));
+                float primaryRoughness = clamp(pathPayload.baseColorRoughness.w, 0.0, 1.0);
+                float primaryHitDistance = primaryHit ? length(primaryPosition - rayOrigin) : 0.0;
+
+                ivec2 outputPixel = ivec2(gl_LaunchIDEXT.xy);
+                vec2 currentUv = (vec2(gl_LaunchIDEXT.xy) + vec2(0.5)) / vec2(gl_LaunchSizeEXT.xy);
+                vec2 motion = vec2(0.0);
+                uint primaryDynamicFlags = 0u;
+                float depthValue = 0.0;
+                if (primaryHit) {
+                    vec3 toHit = primaryPosition - camera.origin.xyz;
+                    float currentViewZ = dot(toHit, camera.forward.xyz);
+                    if (currentViewZ > 0.001) {
+                        depthValue = 0.05 / currentViewZ;
+                        vec3 previousPosition = primaryPosition;
+                        if (primaryDynamicSlot != 0xffffffffu) {
+                            uint metadataBase = primaryDynamicSlot * 7u;
+                            primaryDynamicFlags = floatBitsToUint(dynamicMotion.values[metadataBase + 6u].x);
+                            if ((primaryDynamicFlags & 16u) == 0u) {
+                                uint previousBase = metadataBase + 3u;
+                                previousPosition = vec3(
+                                    dot(dynamicMotion.values[previousBase], vec4(pathPayload.localPosition.xyz, 1.0)),
+                                    dot(dynamicMotion.values[previousBase + 1u], vec4(pathPayload.localPosition.xyz, 1.0)),
+                                    dot(dynamicMotion.values[previousBase + 2u], vec4(pathPayload.localPosition.xyz, 1.0)));
+                            }
+                        }
+                        vec3 previousToHit = previousPosition - camera.previousOrigin.xyz;
+                        float previousViewZ = dot(previousToHit, camera.previousForward.xyz);
+                        if (previousViewZ > 0.001) {
+                            vec2 previousNdc = vec2(
+                                dot(previousToHit, camera.previousRight.xyz)
+                                    / (previousViewZ * camera.previousParameters.x * camera.previousParameters.y),
+                                dot(previousToHit, camera.previousUp.xyz)
+                                    / (previousViewZ * camera.previousParameters.x));
+                            motion = previousNdc * 0.5 + 0.5 - currentUv;
+                        }
+                    }
+                } else {
+                    float previousForward = dot(rayDirection, camera.previousForward.xyz);
+                    if (previousForward > 0.001) {
+                        vec2 previousNdc = vec2(
+                            dot(rayDirection, camera.previousRight.xyz)
+                                / (previousForward * camera.previousParameters.x * camera.previousParameters.y),
+                            dot(rayDirection, camera.previousUp.xyz)
+                                / (previousForward * camera.previousParameters.x));
+                        motion = previousNdc * 0.5 + 0.5 - currentUv;
+                    }
+                }
+
+                uint cacheBase = pixelIndex * 6u;
+                primaryCache.values[cacheBase] = floatBitsToUint(pathPayload.position);
+                primaryCache.values[cacheBase + 1u] = floatBitsToUint(pathPayload.normal);
+                primaryCache.values[cacheBase + 2u] = floatBitsToUint(pathPayload.baseColorRoughness);
+                primaryCache.values[cacheBase + 3u] = floatBitsToUint(pathPayload.material);
+                primaryCache.values[cacheBase + 4u] = floatBitsToUint(pathPayload.opticalLighting);
+                primaryCache.values[cacheBase + 5u] = uvec4(
+                    primaryDynamicSlot,
+                    pathPayload.emitterIndex,
+                    floatBitsToUint(pathPayload.localPosition.w),
+                    primaryDynamicFlags
+                );
+
+                imageStore(fsrMotion, outputPixel, vec4(motion, 0.0, 0.0));
+                imageStore(fsrDepth, outputPixel, vec4(depthValue, 0.0, 0.0, 0.0));
+
+                if (camera.dynamicParameters.w >= 0.0) {
+                    vec3 octNormal = primaryNormal / max(abs(primaryNormal.x) + abs(primaryNormal.y)
+                        + abs(primaryNormal.z), 1.0e-6);
+                    vec3 packedNormal;
+                    packedNormal.y = octNormal.y * 0.5 + 0.5;
+                    packedNormal.x = octNormal.x * 0.5 + packedNormal.y;
+                    packedNormal.y -= octNormal.x * 0.5;
+                    float signedRoughness = octNormal.z < 0.0
+                        ? -max(primaryRoughness, 1.5 / 512.0)
+                        : max(primaryRoughness, 1.5 / 512.0);
+                    packedNormal.z = signedRoughness * 0.5 + 0.5;
+                    imageStore(nrdNormalRoughness, outputPixel, vec4(packedNormal, 0.0));
+                    float nrdViewZValue = primaryHit
+                        ? max(depthValue > 0.0 ? 0.05 / depthValue : 65504.0, 0.001)
+                        : 65504.0;
+                    imageStore(nrdViewZ, outputPixel, vec4(nrdViewZValue, 0.0, 0.0, 0.0));
+                    imageStore(nrdMotion, outputPixel, vec4(motion, 0.0, 0.0));
+                    imageStore(nrdPrimaryPosition, outputPixel, vec4(
+                        primaryHit ? rayDirection * primaryHitDistance : vec3(0.0),
+                        uintBitsToFloat(packHalf2x16(vec2(pathPayload.material.x, pathPayload.material.z)))));
+                    imageStore(nrdMaterial, outputPixel,
+                        vec4(primaryBaseColor, primaryHit ? primaryRoughness : -1.0));
+                }
+            }
+            """;
 }
