@@ -76,6 +76,7 @@ public final class RayTracingScene {
             // Native sections are level 0; coarse sections retain the exact hierarchy key so
             // GPU traversal never has to infer level from an origin that may be 32/64 aligned.
             final RayTracingTerrainLod.NodeKey terrainNodeKey;
+            final boolean coarseCompact;
             private volatile int[] compactMaterialData;
 
             int[] compactMaterialData() {
@@ -103,10 +104,16 @@ public final class RayTracingScene {
             private SectionGeometry(int originX, int originY, int originZ, float[] vertices,
                                     float[] materialData, RayTracingTerrainLod.NodeKey terrainNodeKey,
                                     boolean copyArrays) {
+                this(originX, originY, originZ, vertices, materialData, terrainNodeKey, copyArrays, null, false);
+            }
+
+            private SectionGeometry(int originX, int originY, int originZ, float[] vertices,
+                                    float[] materialData, RayTracingTerrainLod.NodeKey terrainNodeKey,
+                                    boolean copyArrays, int[] prepackedCompact, boolean prepackedCoarse) {
                 if (vertices.length == 0 || vertices.length % 9 != 0) {
                     throw new IllegalArgumentException("Section vertices must contain complete triangles");
                 }
-                if (materialData.length != vertices.length / 9 * FLOATS_PER_TRIANGLE_MATERIAL) {
+                if (prepackedCompact == null && materialData.length != vertices.length / 9 * FLOATS_PER_TRIANGLE_MATERIAL) {
                     throw new IllegalArgumentException("Section material data does not match the triangle count");
                 }
                 this.originX = originX;
@@ -122,7 +129,9 @@ public final class RayTracingScene {
                 // immutable section boundary as a final guard for compiled meshes and custom
                 // BakedQuads that bypass addOrientedTriangle(). Preserve the UV association when
                 // exchanging the second and third vertices.
-                SectionTraits traits = alignTriangleWinding(copiedVertices, copiedMaterialData);
+                SectionTraits traits = copiedMaterialData.length > 0
+                    ? alignTriangleWinding(copiedVertices, copiedMaterialData)
+                    : new SectionTraits(true, new int[0]);
                 this.opaqueTerrain = traits.opaqueTerrain();
                 this.emissiveTriangles = traits.emissiveTriangles();
                 this.cachedEmitters = RayTracingLightTree.extractSectionEmitters(
@@ -131,7 +140,46 @@ public final class RayTracingScene {
                 this.materialData = copiedMaterialData;
                 this.triangleCount = vertices.length / 9;
                 this.vertexFingerprint = java.util.Arrays.hashCode(this.vertices);
-                this.materialFingerprint = java.util.Arrays.hashCode(this.materialData);
+                int[] resolvedCompact = prepackedCompact;
+                boolean resolvedCoarse = prepackedCompact != null && prepackedCoarse;
+                if (resolvedCompact == null) {
+                    if (this.terrainNodeKey.level() >= 1) {
+                        int[] coarse = MaterialPalette.global().packCoarseSection(this.materialData);
+                        if (coarse != null) {
+                            resolvedCompact = coarse;
+                            resolvedCoarse = true;
+                        }
+                    }
+                    if (resolvedCompact == null) {
+                        resolvedCompact = MaterialPalette.global().packSection(this.materialData);
+                    }
+                }
+                this.compactMaterialData = resolvedCompact;
+                this.coarseCompact = resolvedCoarse;
+                this.materialFingerprint = copiedMaterialData.length > 0
+                    ? java.util.Arrays.hashCode(copiedMaterialData)
+                    : java.util.Arrays.hashCode(resolvedCompact);
+            }
+
+            private SectionGeometry(int originX, int originY, int originZ, float[] vertices,
+                                    boolean opaqueTerrain, int[] emissiveTriangles,
+                                    RayTracingLightTree.SectionEmitters cachedEmitters,
+                                    RayTracingTerrainLod.NodeKey terrainNodeKey,
+                                    int[] compactMaterialData, boolean coarseCompact) {
+                this.originX = originX;
+                this.originY = originY;
+                this.originZ = originZ;
+                this.vertices = vertices;
+                this.materialData = new float[0];
+                this.triangleCount = vertices.length / 9;
+                this.vertexFingerprint = java.util.Arrays.hashCode(vertices);
+                this.materialFingerprint = java.util.Arrays.hashCode(compactMaterialData);
+                this.opaqueTerrain = opaqueTerrain;
+                this.emissiveTriangles = emissiveTriangles;
+                this.cachedEmitters = cachedEmitters;
+                this.terrainNodeKey = java.util.Objects.requireNonNull(terrainNodeKey, "terrainNodeKey");
+                this.compactMaterialData = compactMaterialData;
+                this.coarseCompact = coarseCompact;
             }
 
             /** Package-private factory for Rust-built voxel section meshes entering the RT pipeline. */
@@ -170,6 +218,7 @@ public final class RayTracingScene {
                     int vertexOffset = triangle * 9;
                     int materialOffset = triangle * FLOATS_PER_TRIANGLE_MATERIAL;
                     opaque &= materialData[materialOffset + 3] >= 0.999F
+                        && Math.abs(materialData[materialOffset + 7]) <= 0.5F
                         && materialData[materialOffset + 22] <= 1.0e-6F
                         && Math.abs(materialData[materialOffset + 24]) <= 1.0e-6F
                         && Math.abs(materialData[materialOffset + 25]) <= 1.0e-6F
@@ -270,19 +319,38 @@ public final class RayTracingScene {
                     int regionOy = Math.floorDiv(rKey.y(), keyScale) * regionSizeBlocks;
                     int regionOz = Math.floorDiv(rKey.z(), keyScale) * regionSizeBlocks;
                     int totalV = 0;
-                    int totalM = 0;
+                    int totalEmissive = 0;
+                    boolean allOpaque = true;
+                    boolean allCoarse = regionNodeLevel >= 1;
                     for (SectionGeometry s : group) {
                         totalV += s.vertices.length;
-                        totalM += s.materialData.length;
+                        totalEmissive += s.emissiveTriangles.length;
+                        allOpaque &= s.opaqueTerrain;
+                        allCoarse &= s.coarseCompact;
                     }
+                    int stride = allCoarse ? MaterialPalette.COARSE_GPU_INTS_PER_TRIANGLE : MaterialPalette.GPU_INTS_PER_TRIANGLE;
+                    int[] compactMats = new int[(totalV / 9) * stride];
                     float[] verts = new float[totalV];
-                    float[] mats = new float[totalM];
+                    int[] mergedEmissive = totalEmissive > 0 ? new int[totalEmissive] : new int[0];
+                    List<RayTracingLightTree.SectionEmitters> childEmitters = new ArrayList<>(group.size());
+                    float[] dxArr = new float[group.size()];
+                    float[] dyArr = new float[group.size()];
+                    float[] dzArr = new float[group.size()];
+                    int[] triOffsets = new int[group.size()];
                     int vo = 0;
-                    int mo = 0;
-                    for (SectionGeometry s : group) {
+                    int co = 0;
+                    int eo = 0;
+                    int triBase = 0;
+                    for (int gIdx = 0; gIdx < group.size(); gIdx++) {
+                        SectionGeometry s = group.get(gIdx);
                         float dx = s.originX - regionOx;
                         float dy = s.originY - regionOy;
                         float dz = s.originZ - regionOz;
+                        dxArr[gIdx] = dx;
+                        dyArr[gIdx] = dy;
+                        dzArr[gIdx] = dz;
+                        triOffsets[gIdx] = triBase;
+                        childEmitters.add(s.cachedEmitters);
                         float[] sv = s.vertices;
                         for (int i = 0; i < sv.length; i += 3) {
                             verts[vo + i] = sv[i] + dx;
@@ -290,10 +358,26 @@ public final class RayTracingScene {
                             verts[vo + i + 2] = sv[i + 2] + dz;
                         }
                         vo += sv.length;
-                        System.arraycopy(s.materialData, 0, mats, mo, s.materialData.length);
-                        mo += s.materialData.length;
+                        if (allCoarse || !s.coarseCompact) {
+                            int[] sc = s.compactMaterialData();
+                            System.arraycopy(sc, 0, compactMats, co, sc.length);
+                            co += sc.length;
+                        } else {
+                            MaterialPalette.global().packTriangles(s.materialData, 0, s.triangleCount, compactMats, co);
+                            co += s.triangleCount * MaterialPalette.GPU_INTS_PER_TRIANGLE;
+                        }
+                        for (int tri : s.emissiveTriangles) {
+                            mergedEmissive[eo++] = tri + triBase;
+                        }
+                        triBase += s.triangleCount;
                     }
-                    merged.add(takeOwnership(regionOx, regionOy, regionOz, verts, mats, rKey));
+                    RayTracingLightTree.SectionEmitters mergedEmitters = totalEmissive > 0
+                        ? RayTracingLightTree.mergeSectionEmitters(childEmitters, dxArr, dyArr, dzArr, triOffsets)
+                        : RayTracingLightTree.SectionEmitters.EMPTY;
+                    merged.add(new SectionGeometry(
+                        regionOx, regionOy, regionOz, verts,
+                        allOpaque, mergedEmissive, mergedEmitters,
+                        rKey, compactMats, allCoarse));
                 }
                 return merged;
             }
@@ -636,7 +720,9 @@ public final class RayTracingScene {
                     && previous.materialFingerprint == section.materialFingerprint
                     && previous.terrainNodeKey.equals(section.terrainNodeKey)
                     && java.util.Arrays.equals(previous.vertices, section.vertices)
-                    && java.util.Arrays.equals(previous.materialData, section.materialData);
+                    && ((previous.materialData.length > 0 && section.materialData.length > 0)
+                        ? java.util.Arrays.equals(previous.materialData, section.materialData)
+                        : java.util.Arrays.equals(previous.compactMaterialData(), section.compactMaterialData()));
                 merged.put(key, identical ? previous : section);
             }
 
@@ -834,7 +920,8 @@ public final class RayTracingScene {
                 while (this.cursor < end) {
                     BlockPos origin = this.sectionOrigins.get(this.cursor++);
                     LevelChunkSection capturedSection = section(this.level, origin);
-                    CompiledSectionMeshCache.CompiledMesh compiled = CompiledSectionMeshCache.get(origin);
+                    boolean dirtyIncremental = !this.ownsPbrMaterials && this.sectionOrigins.size() <= 32 && capturedSection != null;
+                    CompiledSectionMeshCache.CompiledMesh compiled = dirtyIncremental ? null : CompiledSectionMeshCache.get(origin);
                     SodiumTerrainMeshCache.Mesh sodium = SodiumTerrainMeshCache.get(origin);
                     boolean fluidEnabled = RayTracingClientConfig.INSTANCE.fluidRtEnabled.get();
                     boolean containsFluid = fluidEnabled
@@ -1248,6 +1335,43 @@ public final class RayTracingScene {
         private static void appendSodiumBlocks(FloatAccumulator vertices, FloatAccumulator materials,
                                                 BlockPos origin, SodiumTerrainMeshCache.Mesh mesh,
                                                 RayTracingPbrMaterials pbrMaterials) {
+            SodiumTerrainMeshCache.PrimitiveQuads primitives = mesh.primitives();
+            if (primitives != null) {
+                Direction[] directions = Direction.values();
+                for (int q = 0; q < primitives.count; q++) {
+                    BlockState state = primitives.states[q];
+                    net.minecraft.client.renderer.texture.TextureAtlasSprite sprite = primitives.sprites[q];
+                    byte flags = primitives.flags[q];
+                    boolean layerTranslucent = (flags & 1) != 0;
+                    boolean authoredEmission = (flags & 2) != 0;
+                    int emission = (flags >>> 2) & 0xF;
+                    String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+                    boolean translucent = layerTranslucent || name.contains("glass") || name.contains("water");
+                    MaterialProperties properties = materialProperties(state, layerTranslucent, emission, authoredEmission);
+                    int faceIdx = primitives.faces[q];
+                    Direction direction = faceIdx >= 0 && faceIdx < directions.length ? directions[faceIdx] : null;
+                    int p = q * 12;
+                    int u = q * 8;
+                    addOrientedTriangleRaw(vertices, materials, origin, origin,
+                        primitives.positions[p], primitives.positions[p + 1], primitives.positions[p + 2],
+                        primitives.positions[p + 3], primitives.positions[p + 4], primitives.positions[p + 5],
+                        primitives.positions[p + 6], primitives.positions[p + 7], primitives.positions[p + 8],
+                        direction, primitives.triangleColor(q, 0, 1, 2), properties, translucent, !translucent,
+                        sprite, pbrMaterials,
+                        primitives.uvs[u], primitives.uvs[u + 1],
+                        primitives.uvs[u + 2], primitives.uvs[u + 3],
+                        primitives.uvs[u + 4], primitives.uvs[u + 5]);
+                    addOrientedTriangleRaw(vertices, materials, origin, origin,
+                        primitives.positions[p], primitives.positions[p + 1], primitives.positions[p + 2],
+                        primitives.positions[p + 6], primitives.positions[p + 7], primitives.positions[p + 8],
+                        primitives.positions[p + 9], primitives.positions[p + 10], primitives.positions[p + 11],
+                        direction, primitives.triangleColor(q, 0, 2, 3), properties, translucent, !translucent,
+                        sprite, pbrMaterials,
+                        primitives.uvs[u], primitives.uvs[u + 1],
+                        primitives.uvs[u + 4], primitives.uvs[u + 5],
+                        primitives.uvs[u + 6], primitives.uvs[u + 7]);
+                }
+            }
             for (var captured : mesh.quads()) {
                 BakedQuad quad = captured.geometry();
                 BlockState state = captured.state();
@@ -1444,6 +1568,10 @@ public final class RayTracingScene {
 
             for (Direction direction : Direction.Plane.HORIZONTAL) {
                 BlockPos neighborPos = blockPos.relative(direction);
+                // Do not emit vertical water walls facing unloaded chunks where LOD terrain continues.
+                if (!level.getChunkSource().hasChunk(neighborPos.getX() >> 4, neighborPos.getZ() >> 4)) {
+                    continue;
+                }
                 BlockState neighborState = level.getBlockState(neighborPos);
                 if (!FluidRenderer.shouldRenderFace(fluidState, blockState, direction, neighborState)) {
                     continue;
@@ -1530,6 +1658,11 @@ public final class RayTracingScene {
         }
 
         private static float fluidHeight(ClientLevel level, Fluid fluid, BlockPos pos) {
+            if (!level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+                // Treat unloaded neighbor chunks as neutral so ocean edges stay flat at 8/9
+                // instead of dipping down toward air at the native/LOD seam.
+                return -1.0F;
+            }
             BlockState state = level.getBlockState(pos);
             FluidState fluidState = state.getFluidState();
             if (fluid.isSame(fluidState.getType())) {
@@ -1719,27 +1852,66 @@ public final class RayTracingScene {
             int uv1Index,
             int uv2Index
         ) {
-            if (direction != null && hasOppositeWinding(p0, p1, p2, direction)) {
-                Vector3fc swappedPosition = p1;
-                p1 = p2;
-                p2 = swappedPosition;
-                int swappedIndex = uv1Index;
-                uv1Index = uv2Index;
-                uv2Index = swappedIndex;
-            }
-            addTriangle(vertices, sectionOrigin, blockPos, p0, p1, p2);
-            addMaterial(materialData, tint, properties, translucent, alphaTest, direction, quad,
-                pbrMaterials, uv0Index, uv1Index, uv2Index);
+            long puv0 = quad.packedUV(uv0Index);
+            long puv1 = quad.packedUV(uv1Index);
+            long puv2 = quad.packedUV(uv2Index);
+            addOrientedTriangleRaw(vertices, materialData, sectionOrigin, blockPos,
+                p0.x(), p0.y(), p0.z(),
+                p1.x(), p1.y(), p1.z(),
+                p2.x(), p2.y(), p2.z(),
+                direction, tint, properties, translucent, alphaTest,
+                quad.materialInfo().sprite(), pbrMaterials,
+                UVPair.unpackU(puv0), UVPair.unpackV(puv0),
+                UVPair.unpackU(puv1), UVPair.unpackV(puv1),
+                UVPair.unpackU(puv2), UVPair.unpackV(puv2));
         }
 
-        private static boolean hasOppositeWinding(Vector3fc p0, Vector3fc p1, Vector3fc p2,
+        private static void addOrientedTriangleRaw(
+            FloatAccumulator vertices,
+            FloatAccumulator materialData,
+            BlockPos sectionOrigin,
+            BlockPos blockPos,
+            float p0x, float p0y, float p0z,
+            float p1x, float p1y, float p1z,
+            float p2x, float p2y, float p2z,
+            Direction direction,
+            int tint,
+            MaterialProperties properties,
+            boolean translucent,
+            boolean alphaTest,
+            net.minecraft.client.renderer.texture.TextureAtlasSprite sprite,
+            RayTracingPbrMaterials pbrMaterials,
+            float u0, float v0,
+            float u1, float v1,
+            float u2, float v2
+        ) {
+            if (direction != null && hasOppositeWinding(p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, direction)) {
+                float sx = p1x, sy = p1y, sz = p1z;
+                p1x = p2x; p1y = p2y; p1z = p2z;
+                p2x = sx; p2y = sy; p2z = sz;
+                float su = u1, sv = v1;
+                u1 = u2; v1 = v2;
+                u2 = su; v2 = sv;
+            }
+            addVertex(vertices, sectionOrigin, blockPos, p0x, p0y, p0z);
+            addVertex(vertices, sectionOrigin, blockPos, p1x, p1y, p1z);
+            addVertex(vertices, sectionOrigin, blockPos, p2x, p2y, p2z);
+            addMaterialRaw(materialData, tint, properties, translucent, alphaTest, direction,
+                sprite, pbrMaterials,
+                p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z,
+                u0, v0, u1, v1, u2, v2);
+        }
+
+        private static boolean hasOppositeWinding(float p0x, float p0y, float p0z,
+                                                  float p1x, float p1y, float p1z,
+                                                  float p2x, float p2y, float p2z,
                                                   Direction direction) {
-            float ax = p1.x() - p0.x();
-            float ay = p1.y() - p0.y();
-            float az = p1.z() - p0.z();
-            float bx = p2.x() - p0.x();
-            float by = p2.y() - p0.y();
-            float bz = p2.z() - p0.z();
+            float ax = p1x - p0x;
+            float ay = p1y - p0y;
+            float az = p1z - p0z;
+            float bx = p2x - p0x;
+            float by = p2y - p0y;
+            float bz = p2z - p0z;
             float crossX = ay * bz - az * by;
             float crossY = az * bx - ax * bz;
             float crossZ = ax * by - ay * bx;
@@ -1753,35 +1925,21 @@ public final class RayTracingScene {
             return directionDot < 0.0F;
         }
 
-        private static void addTriangle(
-            FloatAccumulator vertices,
-            BlockPos sectionOrigin,
-            BlockPos blockPos,
-            Vector3fc p0,
-            Vector3fc p1,
-            Vector3fc p2
-        ) {
-            addVertex(vertices, sectionOrigin, blockPos, p0);
-            addVertex(vertices, sectionOrigin, blockPos, p1);
-            addVertex(vertices, sectionOrigin, blockPos, p2);
-        }
-
-        private record MaterialProperties(float roughness, float metallic, float emission, float reflectivity, float vegetationKind, OpticalProperties optical) {
-        }
-
-        private record OpticalProperties(float ior, float absorptionR, float absorptionG, float absorptionB,
-                                         float opacity, float dispersionScale) {
-        }
-
         private static MaterialProperties materialProperties(BlockState state, BakedQuad quad,
                                                              boolean modelHasAuthoredEmission) {
+            return materialProperties(state, quad.materialInfo().layer().translucent(),
+                quad.materialInfo().lightEmission(), modelHasAuthoredEmission);
+        }
+
+        private static MaterialProperties materialProperties(BlockState state, boolean layerTranslucent,
+                                                             int quadLightEmission, boolean modelHasAuthoredEmission) {
             String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
             boolean metal = name.contains("iron")
                 || name.contains("gold")
                 || name.contains("copper")
                 || name.contains("netherite")
                 || name.contains("anvil");
-            boolean translucent = quad.materialInfo().layer().translucent()
+            boolean translucent = layerTranslucent
                 || name.contains("glass") || name.contains("water");
             // Prime treats vanilla glass and water as exact smooth dielectric interfaces. A
             // non-zero GGX lobe turns colored transmission into a noisy optional branch.
@@ -1791,7 +1949,7 @@ public final class RayTracingScene {
             // share the bulb's atlas without emitting. Legacy/vanilla models with no authored
             // emission still need their world-light fallback (torch, glowstone, lantern, ...).
             int blockLightLevel = RayTracingModelEmission.materialLevel(state.getLightEmission(),
-                quad.materialInfo().lightEmission(), modelHasAuthoredEmission);
+                quadLightEmission, modelHasAuthoredEmission);
             // Block light feeds both the visible glow and the light-tree emitters. The scalar map
             // alone is far below the sun's effective irradiance scale, so an indoor scene renders
             // nearly black next to clipped lamps; emissionScale recalibrates it.
@@ -1815,33 +1973,54 @@ public final class RayTracingScene {
                 : new OpticalProperties(1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F);
         }
 
-        private static void addMaterial(
+        private record MaterialProperties(float roughness, float metallic, float emission, float reflectivity, float vegetationKind, OpticalProperties optical) {
+        }
+
+        private record OpticalProperties(float ior, float absorptionR, float absorptionG, float absorptionB,
+                                         float opacity, float dispersionScale) {
+        }
+
+        private static void addMaterialRaw(
             FloatAccumulator materialData,
             int color,
             MaterialProperties properties,
             boolean translucent,
             boolean alphaTest,
             Direction direction,
-            BakedQuad quad,
+            net.minecraft.client.renderer.texture.TextureAtlasSprite sprite,
             RayTracingPbrMaterials pbrMaterials,
-            int uv0Index,
-            int uv1Index,
-            int uv2Index
+            float p0x, float p0y, float p0z,
+            float p1x, float p1y, float p1z,
+            float p2x, float p2y, float p2z,
+            float u0, float v0,
+            float u1, float v1,
+            float u2, float v2
         ) {
-            RayTracingPbrMaterials.Sample pbr = pbrMaterials.sample(
-                quad.materialInfo().sprite(),
-                quad.packedUV(uv0Index),
-                quad.packedUV(uv1Index),
-                quad.packedUV(uv2Index)
-            );
+            RayTracingPbrMaterials.Sample pbr = pbrMaterials.sample(sprite, u0, v0, u1, v1, u2, v2);
             // Keep the geometric face normal in the material; GPU PBR sampling applies the normal map per hit.
-            Vector3fc geometricNormal = RayTracingTangent.geometricNormal(
-                quad, uv0Index, uv1Index, uv2Index);
-            float normalX = geometricNormal.x();
-            float normalY = geometricNormal.y();
-            float normalZ = geometricNormal.z();
-            RayTracingTangent.Frame tangent = RayTracingTangent.fromBakedQuad(
-                quad, uv0Index, uv1Index, uv2Index, normalX, normalY, normalZ);
+            float ax = p1x - p0x, ay = p1y - p0y, az = p1z - p0z;
+            float bx = p2x - p0x, by = p2y - p0y, bz = p2z - p0z;
+            float nx = ay * bz - az * by;
+            float ny = az * bx - ax * bz;
+            float nz = ax * by - ay * bx;
+            float lengthSquared = nx * nx + ny * ny + nz * nz;
+            float normalX, normalY, normalZ;
+            if (Float.isFinite(lengthSquared) && lengthSquared > 1.0E-20F) {
+                float inv = 1.0F / (float)Math.sqrt(lengthSquared);
+                normalX = nx * inv;
+                normalY = ny * inv;
+                normalZ = nz * inv;
+            } else if (direction != null) {
+                normalX = direction.getStepX();
+                normalY = direction.getStepY();
+                normalZ = direction.getStepZ();
+            } else {
+                normalX = 0.0F; normalY = 1.0F; normalZ = 0.0F;
+            }
+            RayTracingTangent.Frame tangent = RayTracingTangent.fromTriangle(
+                p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z,
+                u0, v0, u1, v1, u2, v2,
+                normalX, normalY, normalZ);
             float roughness = pbr.hasSpecular() ? pbr.roughness() : properties.roughness();
             float metallic = pbr.hasSpecular() ? Math.max(properties.metallic(), pbr.metallic()) : properties.metallic();
             float reflectivity = pbr.hasSpecular() ? pbr.reflectivity() : properties.reflectivity();
@@ -1856,9 +2035,12 @@ public final class RayTracingScene {
             materialData.add(normalZ);
             // Reserved normal.w: 0 ordinary, 1 thin grass/fern, 2 leaves.
             materialData.add(properties.vegetationKind());
-            addUv(materialData, quad.packedUV(uv0Index));
-            addUv(materialData, quad.packedUV(uv1Index));
-            addUv(materialData, quad.packedUV(uv2Index));
+            materialData.add(u0);
+            materialData.add(v0);
+            materialData.add(u1);
+            materialData.add(v1);
+            materialData.add(u2);
+            materialData.add(v2);
             materialData.add(alphaTest ? 1.0F : 0.0F);
             // UV2.w remains the texture-kind flag; lighting.x stores the UV tangent rotation,
             // lighting.y stores optical dispersion, lighting.z stores tangent handedness, and

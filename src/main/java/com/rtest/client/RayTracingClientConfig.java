@@ -49,6 +49,16 @@ public final class RayTracingClientConfig {
     public final ModConfigSpec.IntValue volumetricShadowSamples;
     public final ModConfigSpec.DoubleValue sunAngleOffset;
     public final ModConfigSpec.DoubleValue sunAzimuthOffset;
+    public final ModConfigSpec.BooleanValue flashlightEnabled;
+    public final ModConfigSpec.ConfigValue<String> flashlightMode;
+    public final ModConfigSpec.DoubleValue flashlightIntensity;
+    public final ModConfigSpec.DoubleValue flashlightRange;
+    public final ModConfigSpec.DoubleValue flashlightInnerAngle;
+    public final ModConfigSpec.DoubleValue flashlightOuterAngle;
+    public final ModConfigSpec.DoubleValue flashlightColorTemperature;
+    public final ModConfigSpec.DoubleValue flashlightHandOffset;
+    public final ModConfigSpec.DoubleValue flashlightInertia;
+    public final ModConfigSpec.DoubleValue flashlightVolumetricStrength;
     public final ModConfigSpec.IntValue giBounces;
     public final ModConfigSpec.IntValue giSamplingEighths;
     public final ModConfigSpec.BooleanValue restirDirectEnabled;
@@ -80,6 +90,7 @@ public final class RayTracingClientConfig {
     public final ModConfigSpec.DoubleValue pbrParallaxDepth;
     public final ModConfigSpec.ConfigValue<String> fsrQuality;
     public final ModConfigSpec.ConfigValue<String> upscaler;
+    public final ModConfigSpec.ConfigValue<String> frameGeneration;
     public final ModConfigSpec.BooleanValue hdrEnabled;
     public final ModConfigSpec.BooleanValue hdrWideGamutEnabled;
     public final ModConfigSpec.BooleanValue nativeColorDecodeEnabled;
@@ -282,26 +293,26 @@ public final class RayTracingClientConfig {
             .comment("Native-detail radius around the camera for terrain LOD, in chunks.")
             .defineInRange("terrainLodNativeRadiusChunks", 8, 2, 64);
         terrainLodMaxLevel = builder
-            .comment("Maximum terrain LOD level: 1=32^3 blocks with 4-block cells, 2=64^3 blocks with 8-block cells.")
-            .defineInRange("terrainLodMaxLevel", 2, 1, 2);
+            .comment("Maximum terrain LOD level: 1=32^3, 2=64^3, 3=128^3, 4=256^3 blocks.")
+            .defineInRange("terrainLodMaxLevel", 4, 1, 4);
         terrainLodBuildBudget = builder
             .comment("Maximum number of terrain LOD builds started per frame.")
-            .defineInRange("terrainLodBuildBudget", 1, 1, 8);
+            .defineInRange("terrainLodBuildBudget", 4, 1, 32);
         terrainLodPublishBudgetKiB = builder
             .comment("Maximum new LOD mesh bytes admitted per composition, in KiB. One oversized node is allowed alone; this excludes native-scene compaction and acceleration-structure costs.")
-            .defineInRange("terrainLodPublishBudgetKiB", 2048, 64, 65536);
+            .defineInRange("terrainLodPublishBudgetKiB", 8192, 64, 131072);
         terrainLodQueueLimit = builder
             .comment("Maximum queued terrain LOD builds.")
-            .defineInRange("terrainLodQueueLimit", 32, 4, 256);
+            .defineInRange("terrainLodQueueLimit", 128, 4, 512);
         terrainLodFarCacheEnabled = builder
             .comment("Retain immutable opaque terrain proxies after chunks leave the loaded client window. Unknown chunks are never fabricated.")
             .define("terrainLodFarCacheEnabled", true);
         terrainLodFarRadiusChunks = builder
-            .comment("Maximum outer terrain LOD boundary in chunks (default 128, max 2048).")
-            .defineInRange("terrainLodFarRadiusChunks", 128, 8, 2048);
+            .comment("Maximum outer terrain LOD boundary in chunks (default 256, max 2048).")
+            .defineInRange("terrainLodFarRadiusChunks", 256, 8, 2048);
         terrainLodGpuTraversalEnabled = builder
-            .comment("Use the experimental GPU terrain node/Hi-Z traversal to rewrite static TLAS instance masks before tracing.")
-            .define("terrainLodGpuTraversalEnabled", false);
+            .comment("Use GPU compute frustum + Hi-Z occlusion culling to rewrite static TLAS instance masks before tracing (default true; disable for unculled 360-degree far reflections/shadows).")
+            .define("terrainLodGpuTraversalEnabled", true);
         terrainLodWhiteRoughMaterial = builder
             .comment("Override all terrain LOD proxy materials to flat white (albedo=1.0) and fully rough (roughness=1.0).")
             .define("terrainLodWhiteRoughMaterial", false);
@@ -319,6 +330,8 @@ public final class RayTracingClientConfig {
             .define("fsrQuality", "native_aa");
         upscaler = builder.comment("Temporal reconstruction: fsr, dlss, dlss_rr. Unsupported GPUs use FSR. RR replaces NRD.")
             .define("upscaler", "fsr");
+        frameGeneration = builder.comment("Frame generation mode: off, fsr3 (Vulkan compute optical-flow + motion-vector interpolation with HUD separation).")
+            .define("frameGeneration", "off");
         hdrEnabled = builder
             .comment("Use an HDR float swapchain when supported. Disabled by default for a standard sRGB/SDR output.")
             .define("hdrEnabled", false);
@@ -339,6 +352,36 @@ public final class RayTracingClientConfig {
         fluidRtEnabled = builder
             .comment("Capture vanilla fluid surfaces in the RT scene. Disable to use the compiled terrain fallback.")
             .define("fluidRtEnabled", true);
+        flashlightEnabled = builder
+            .comment("Enable handheld dynamic ray-traced flashlight spotlight.")
+            .define("flashlightEnabled", true);
+        flashlightMode = builder
+            .comment("Flashlight activation mode: held (Eye of Ender in main/offhand) or always (headlamp/always on).")
+            .define("flashlightMode", "held");
+        flashlightIntensity = builder
+            .comment("Flashlight luminous intensity (default 30.0).")
+            .defineInRange("flashlightIntensity", 30.0D, 1.0D, 120.0D);
+        flashlightRange = builder
+            .comment("Maximum flashlight illumination range in blocks (default 64.0).")
+            .defineInRange("flashlightRange", 64.0D, 8.0D, 160.0D);
+        flashlightInnerAngle = builder
+            .comment("Inner hotspot cone half-angle in degrees (default 11.5).")
+            .defineInRange("flashlightInnerAngle", 11.5D, 3.0D, 40.0D);
+        flashlightOuterAngle = builder
+            .comment("Outer spill cone half-angle in degrees (default 31.0).")
+            .defineInRange("flashlightOuterAngle", 31.0D, 8.0D, 70.0D);
+        flashlightColorTemperature = builder
+            .comment("Flashlight color temperature in Kelvin (2000K warm halogen to 12000K cool tactical LED, default 5300K).")
+            .defineInRange("flashlightColorTemperature", 5300.0D, 2000.0D, 12000.0D);
+        flashlightHandOffset = builder
+            .comment("Hand-offset parallax multiplier (0 = eye-centered headlamp, 1 = standard hand hold, 2 = wide offset).")
+            .defineInRange("flashlightHandOffset", 1.0D, 0.0D, 2.0D);
+        flashlightInertia = builder
+            .comment("Handheld aim inertia (0 = instant rigid lock, 1 = natural hand follow, 2 = heavy cinematic sway).")
+            .defineInRange("flashlightInertia", 1.0D, 0.0D, 2.0D);
+        flashlightVolumetricStrength = builder
+            .comment("3D volumetric fog beam scattering multiplier for the flashlight (0 = off, default 1.0).")
+            .defineInRange("flashlightVolumetricStrength", 1.0D, 0.0D, 3.0D);
         dynamicEntityMvpEnabled = builder
             .comment("Legacy compatibility value. The complete-world RT path requires captured entity and block-entity geometry and re-enables this value when F8 starts RT.")
             .define("dynamicEntityMvpEnabled", true);

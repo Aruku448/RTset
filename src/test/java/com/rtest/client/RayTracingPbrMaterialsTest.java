@@ -253,9 +253,9 @@ public final class RayTracingPbrMaterialsTest {
         require(pass, "buffer.putFloat(284, pbrWetnessStrength)");
         require(pass, "buffer.putFloat(288, pbrParallaxDepth)");
         require(pass, ".putFloat(292, emissionScale)");
-        require(pass, ".range(304)");
+        require(pass, ".range(352)");
         require(materials, "float textureAo");
-        require(scene, "RayTracingTangent.fromBakedQuad");
+        require(scene, "RayTracingTangent.fromTriangle");
         require(item, "RayTracingTangent.fromBakedQuad");
         require(player, "RayTracingTangent.fromTriangle");
     }

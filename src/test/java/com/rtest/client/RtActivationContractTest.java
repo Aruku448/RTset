@@ -58,7 +58,6 @@ public final class RtActivationContractTest {
         require(effectiveLodSource, "if (terrainLodScheduler != null || terrainLodSourceGeometry != null)");
         require(effectiveLodSource, "candidateTriangleCount > MAX_TRIANGLES_FOR_GPU_TERRAIN_TRAVERSAL");
         require(effectiveLodSource, "&& !terrainLodGpuCandidateLimitExceeded;");
-        require(effectiveLodSource, "gpuTraversalEnabled &= terrainLodPending.isEmpty();");
         require(effectiveLodSource, "compositionNeeded |= terrainLodCompositionPending");
         require(effectiveLodSource, "TERRAIN_COMPOSITION_EXECUTOR");
 
@@ -80,8 +79,8 @@ public final class RtActivationContractTest {
         if (selectionGate < 0 || hierarchyBuild < selectionGate) {
             throw new AssertionError("terrain LOD hierarchy selection must be cached between state changes");
         }
-        require(probe, "TERRAIN_LOD_SELECTION_INTERVAL_NANOS = 1_000_000_000L;");
-        require(lodSource, "terrainLodScheduler.poll(budget, terrainLodSourceGeneration,");
+        require(probe, "TERRAIN_LOD_SELECTION_INTERVAL_NANOS = 250_000_000L;");
+        require(lodSource, "terrainLodScheduler.poll(admissionBudget,");
         require(lodSource, "new RayTracingTerrainLodScheduler.NodeKey(id), terrainLodSourceGeneration,");
         if (lodSource.contains("terrainLodSceneGeneration != sceneGeneration")) {
             throw new AssertionError("pending block events must not cancel builds for an unchanged LOD source snapshot");

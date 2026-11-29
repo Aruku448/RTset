@@ -14,6 +14,8 @@ public final class CloudVolumeContractTest {
     public static void main(String[] args) throws Exception {
         Path root = Path.of("src/main/resources/rtest");
         String march = Files.readString(root.resolve("shaders/cloud_march.comp"));
+        String shadow = Files.readString(root.resolve("shaders/cloud_shadow.comp"));
+        String temporal = Files.readString(root.resolve("shaders/cloud_temporal.comp"));
         String composite = Files.readString(root.resolve("shaders/cloud_composite.comp"));
         String pass = Files.readString(Path.of(
                 "src/main/java/com/rtest/client/fsr/CloudVolumePass.java"));
@@ -32,6 +34,18 @@ public final class CloudVolumeContractTest {
                 "binding 6 reads the sky behind the cloud");
         require(march.contains("binding = 7, rgba32f) uniform readonly image2D atmosphereSkyView"),
                 "binding 7 reads the Prime SkyView LUT");
+        require(march.contains("binding = 10, r16f) uniform writeonly image2D cloudDepthOut"),
+                "binding 10 writes transmittance-weighted cloud depth");
+        require(march.contains("binding = 11, rgba16f) uniform readonly image2D atmosphereTransmittance"),
+                "binding 11 reads Prime transmittance LUT");
+        require(temporal.contains("binding = 5, r16f) uniform readonly image2D cloudDepth"),
+                "temporal binding 5 reads transmittance-weighted cloud depth");
+        require(march.contains("const float SHAPE_SCALE = 1.0 / 4200.0;")
+                && shadow.contains("const float SHAPE_SCALE = 1.0 / 4200.0;"),
+                "march and shadow must share SHAPE_SCALE");
+        require(march.contains("const float SIGMA = 0.052;")
+                && shadow.contains("const float SIGMA = 0.052;"),
+                "march and shadow must share SIGMA");
         int pushStart = march.indexOf("layout(push_constant) uniform CloudParams {");
         int pushEnd = march.indexOf("} pc;", pushStart);
         require(pushStart >= 0 && pushEnd > pushStart, "march push constant block is missing");
@@ -52,10 +66,14 @@ public final class CloudVolumeContractTest {
                     "missing march push write at offset " + offset);
         }
 
+        verifySpirv(root.resolve("shaders/cloud_weather_map.comp.spv"));
         verifySpirv(root.resolve("shaders/cloud_march.comp.spv"));
         verifySpirv(root.resolve("shaders/cloud_shadow.comp.spv"));
         verifySpirv(root.resolve("shaders/cloud_temporal.comp.spv"));
         verifySpirv(root.resolve("shaders/cloud_composite.comp.spv"));
+        verifySpirv(root.resolve("shaders/froxel_inject.comp.spv"));
+        verifySpirv(root.resolve("shaders/froxel_integrate.comp.spv"));
+        verifySpirv(root.resolve("shaders/froxel_composite.comp.spv"));
         require(Files.size(root.resolve("cloud/cloud_shape.rg8.bin")) == 128L * 128L * 128L * 2L,
                 "shape noise must be 128^3 RG8");
         require(Files.size(root.resolve("cloud/cloud_detail.rgba8.bin")) == 64L * 64L * 64L * 4L,

@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vulkan.VulkanDevice;
 import com.mojang.logging.LogUtils;
 import com.rtest.client.HdrSupport;
 import com.rtest.client.RayTracingClientConfig;
+import com.rtest.client.atmosphere.WeatherState;
 import java.util.ArrayList;
 import java.util.List;
 import org.lwjgl.system.MemoryStack;
@@ -43,6 +44,10 @@ public final class RtestFsr3 implements AutoCloseable {
     private final AerialPerspectiveComposite aerialComposite;
     private CloudVolumePass clouds;
     private boolean cloudFailed;
+    private FroxelVolumePass froxels;
+    private boolean froxelFailed;
+    private RtestFrameGeneration frameGeneration;
+    private boolean frameGenerationFailed;
     private RtestFsrCamera currentCamera;
     private long currentSceneRevision;
     private long currentAtlasView;
@@ -53,9 +58,23 @@ public final class RtestFsr3 implements AutoCloseable {
     private float currentSunIntensity = 1.0F;
     private float currentRain;
     private float currentThunder;
+    private WeatherState currentWeather = WeatherState.clearDefaults();
+    private float currentMoonDirectionX;
+    private float currentMoonDirectionY = 1.0F;
+    private float currentMoonDirectionZ;
+    private float currentMoonIrradiance;
     private float cloudSeconds;
     private long atmosphereSkyView;
+    private long atmosphereTransmittanceView;
     private float atmosphereEyeRadiusKm;
+    private long froxelLightBuffer;
+    private long froxelLightSize;
+    private float froxelOriginX, froxelOriginY, froxelOriginZ;
+    private float froxelDaylight = 1.0F;
+    private float froxelStrength;
+    private float flashlightPosX, flashlightPosY, flashlightPosZ, flashlightIntensity;
+    private float flashlightDirX, flashlightDirY, flashlightDirZ = 1.0F, flashlightCosInner = 0.98F;
+    private float flashlightColR = 1.0F, flashlightColG = 0.955F, flashlightColB = 0.885F, flashlightCosOuter = 0.857F;
     private NrdDenoiser.FrameToken nrdToken;
     private boolean nrdWasEnabled;
     private boolean denoiserModeLogged;
@@ -322,6 +341,45 @@ public final class RtestFsr3 implements AutoCloseable {
         }
     }
 
+    /** Points volumetric clouds at Prime's 1D solar transmittance LUT (0 restores fallback). */
+    public void setAtmosphereTransmittance(long view) {
+        this.atmosphereTransmittanceView = view;
+        if (this.clouds != null) {
+            this.clouds.setTransmittanceLut(view);
+        }
+    }
+
+    /** Supplies handheld Eye-of-Ender flashlight parameters for 3D volumetric beam scattering. */
+    public void setFlashlight(float posX, float posY, float posZ, float intensity,
+                              float dirX, float dirY, float dirZ, float cosInner,
+                              float colR, float colG, float colB, float cosOuter) {
+        this.flashlightPosX = posX;
+        this.flashlightPosY = posY;
+        this.flashlightPosZ = posZ;
+        this.flashlightIntensity = Float.isFinite(intensity) ? Math.max(intensity, 0.0F) : 0.0F;
+        this.flashlightDirX = dirX;
+        this.flashlightDirY = dirY;
+        this.flashlightDirZ = dirZ;
+        this.flashlightCosInner = cosInner;
+        this.flashlightColR = colR;
+        this.flashlightColG = colG;
+        this.flashlightColB = colB;
+        this.flashlightCosOuter = cosOuter;
+    }
+
+    /** Supplies scene light buffer and world state for 3D temporal froxel volumetric fog. */
+    public void setFroxelContext(long lightBuffer, long lightSize,
+                                 float originX, float originY, float originZ,
+                                 float daylight, float strength) {
+        this.froxelLightBuffer = lightBuffer;
+        this.froxelLightSize = lightSize;
+        this.froxelOriginX = originX;
+        this.froxelOriginY = originY;
+        this.froxelOriginZ = originZ;
+        this.froxelDaylight = Float.isFinite(daylight) ? Math.clamp(daylight, 0.0F, 1.0F) : 1.0F;
+        this.froxelStrength = Float.isFinite(strength) ? Math.clamp(strength, 0.0F, 2.0F) : 0.0F;
+    }
+
     /** Solar irradiance already resolved for this frame; clouds must match scene units. */
     public void setSunIntensity(float intensity) {
         if (!Float.isFinite(intensity) || intensity < 0.0F) {
@@ -332,8 +390,22 @@ public final class RtestFsr3 implements AutoCloseable {
 
     /** Current world weather intensities (0..1) for volumetric cloud coverage and storm darkening. */
     public void setWeather(float rain, float thunder) {
+        setWeather(rain, thunder, WeatherState.clearDefaults());
+    }
+
+    /** Current world weather intensities and solved physical weather state. */
+    public void setWeather(float rain, float thunder, WeatherState weatherState) {
         this.currentRain = Float.isFinite(rain) ? Math.clamp(rain, 0.0F, 1.0F) : 0.0F;
         this.currentThunder = Float.isFinite(thunder) ? Math.clamp(thunder, 0.0F, 1.0F) : 0.0F;
+        this.currentWeather = weatherState != null ? weatherState : WeatherState.clearDefaults();
+    }
+
+    /** Current lunar direction and phase irradiance for nocturnal volumetric cloud lighting. */
+    public void setMoon(float dirX, float dirY, float dirZ, float irradiance) {
+        this.currentMoonDirectionX = Float.isFinite(dirX) ? dirX : 0.0F;
+        this.currentMoonDirectionY = Float.isFinite(dirY) ? dirY : 1.0F;
+        this.currentMoonDirectionZ = Float.isFinite(dirZ) ? dirZ : 0.0F;
+        this.currentMoonIrradiance = Float.isFinite(irradiance) ? Math.max(irradiance, 0.0F) : 0.0F;
     }
 
     public RtestDenoiserMode denoiserMode() {
@@ -456,6 +528,35 @@ public final class RtestFsr3 implements AutoCloseable {
                 this.aerialComposite.record(commandBuffer, this.renderWidth(), this.renderHeight(), true);
                 computeReadWriteBarrier(commandBuffer);
             }
+            if (this.froxelStrength > 1.0e-4F && !this.froxelFailed) {
+                try {
+                    if (this.froxels == null) {
+                        this.froxels = FroxelVolumePass.create(this.context, this.sceneColor, this.depth,
+                                this.cloudShadowMap, this.cloudShadowSampler);
+                    }
+                    this.froxels.setLightDataBuffer(this.froxelLightBuffer, this.froxelLightSize);
+                    this.froxels.setFlashlight(
+                            this.flashlightPosX, this.flashlightPosY, this.flashlightPosZ, this.flashlightIntensity,
+                            this.flashlightDirX, this.flashlightDirY, this.flashlightDirZ, this.flashlightCosInner,
+                            this.flashlightColR, this.flashlightColG, this.flashlightColB, this.flashlightCosOuter);
+                    computeReadWriteBarrier(commandBuffer);
+                    this.froxels.record(commandBuffer, this.currentCamera,
+                            this.currentSunDirectionX, this.currentSunDirectionY, this.currentSunDirectionZ,
+                            this.froxelDaylight, this.cloudSeconds, this.currentWeather,
+                            this.froxelOriginX, this.froxelOriginY, this.froxelOriginZ, this.froxelStrength);
+                } catch (RuntimeException failure) {
+                    this.froxelFailed = true;
+                    if (this.froxels != null) {
+                        try {
+                            this.froxels.close();
+                        } catch (Throwable closeFailure) {
+                            failure.addSuppressed(closeFailure);
+                        }
+                        this.froxels = null;
+                    }
+                    LOGGER.error("RTest 3D froxel volumetric fog disabled after failure", failure);
+                }
+            }
             milestone.accept(18);
             boolean cloudsEnabled = RayTracingClientConfig.INSTANCE.cloudEnabled.get();
             if (!cloudsEnabled) {
@@ -475,13 +576,16 @@ public final class RtestFsr3 implements AutoCloseable {
                         this.clouds = CloudVolumePass.create(this.context, this.sceneColor, this.depth,
                                 this.cloudShadowMap, this.cloudShadowSampler);
                         this.clouds.setSkyLut(this.atmosphereSkyView);
+                        this.clouds.setTransmittanceLut(this.atmosphereTransmittanceView);
                     }
                     this.cloudSeconds += Math.clamp(token.deltaSeconds(), 0.0F, 0.1F);
                     computeReadWriteBarrier(commandBuffer);
                     this.clouds.record(commandBuffer, this.currentCamera,
                             this.currentSunDirectionX, this.currentSunDirectionY, this.currentSunDirectionZ,
                             this.currentSunIntensity, this.cloudSeconds, this.atmosphereEyeRadiusKm,
-                            this.currentRain, this.currentThunder);
+                            this.currentRain, this.currentThunder, this.currentWeather,
+                            this.currentMoonDirectionX, this.currentMoonDirectionY, this.currentMoonDirectionZ,
+                            this.currentMoonIrradiance);
                 } catch (RuntimeException failure) {
                     // Clouds are optional; a failed pipeline must not take down RT
                     // or leave a half-initialized descriptor bound on later frames.
@@ -500,6 +604,36 @@ public final class RtestFsr3 implements AutoCloseable {
             // No dedicated GPU timestamp slot is free here; cloud cost is folded
             // into the upscaler milestone instead of rewriting an existing query.
             this.upscaler.record(commandBuffer, token, milestone);
+            boolean fgEnabled = RtestFrameGeneration.isEnabled();
+            if (!fgEnabled) {
+                if (this.frameGeneration != null) {
+                    this.frameGeneration.close();
+                    this.frameGeneration = null;
+                }
+                this.frameGenerationFailed = false;
+            } else if (!this.frameGenerationFailed) {
+                try {
+                    if (this.frameGeneration == null) {
+                        this.frameGeneration = RtestFrameGeneration.create(
+                            this.context, this.context.device(),
+                            this.displayOutput, this.motion, this.depth);
+                    }
+                    this.frameGeneration.recordInterpolate(
+                        commandBuffer, this.displayOutput,
+                        token.reset() || token.cameraCut(), token.deltaSeconds());
+                } catch (RuntimeException failure) {
+                    this.frameGenerationFailed = true;
+                    if (this.frameGeneration != null) {
+                        try {
+                            this.frameGeneration.close();
+                        } catch (Throwable closeFailure) {
+                            failure.addSuppressed(closeFailure);
+                        }
+                        this.frameGeneration = null;
+                    }
+                    LOGGER.error("RTest FSR3 frame generation disabled after failure", failure);
+                }
+            }
         } catch (Throwable failure) {
             if (this.nrdToken != null) {
                 try {
@@ -539,6 +673,14 @@ public final class RtestFsr3 implements AutoCloseable {
             return;
         }
         this.closed = true;
+        if (this.frameGeneration != null) {
+            this.frameGeneration.close();
+            this.frameGeneration = null;
+        }
+        if (this.froxels != null) {
+            this.froxels.close();
+            this.froxels = null;
+        }
         if (this.clouds != null) {
             this.clouds.close();
             this.clouds = null;

@@ -17,8 +17,54 @@ final class RayTracingAtmosphereShader {
             // Radius is supplied by the host: (worldY + 64) * .001 + .300 + 6360.
             layout(set = 0, binding = 29, std140) uniform AtmosphereCamera {
                 vec4 parameters;
-                vec4 cloudShadow; // x = originX, y = originZ, z = kh (0 = disabled), w = cloudMidY
+                vec4 cloudShadow;       // x = originX, y = originZ, z = kh (0 = disabled), w = cloudMidY
+                vec4 weatherAtmosphere; // x = sunDirectAtten, y = skyDesaturation, z = overcastLift, w = lightningFlash
+                vec4 weatherFog;        // x = rainMistDensity, y = rainMistHeightFalloff, z = wetness, w = overcast
             } atmosphereCamera;
+            float weatherDirectAttenuation(float rain, float thunder) {
+                if (atmosphereCamera.weatherAtmosphere.x > 0.0) {
+                    return clamp(atmosphereCamera.weatherAtmosphere.x, 0.05, 1.0);
+                }
+                return clamp(1.0 - rain * 0.72 - thunder * 0.22, 0.06, 1.0);
+            }
+            vec3 applyWeatherSkyTint(vec3 sky, float rain, float thunder, float daylight) {
+                float desat = atmosphereCamera.weatherAtmosphere.x > 0.0
+                    ? clamp(atmosphereCamera.weatherAtmosphere.y, 0.0, 1.0)
+                    : smoothstep(0.05, 0.90, rain * 0.85 + thunder * 0.35);
+                float lift = atmosphereCamera.weatherAtmosphere.x > 0.0
+                    ? clamp(atmosphereCamera.weatherAtmosphere.z, 0.15, 1.2)
+                    : mix(1.0, 0.76 - 0.20 * thunder, rain) * mix(0.85, 1.0, daylight);
+                float flash = max(atmosphereCamera.weatherAtmosphere.w, 0.0);
+                float luma = dot(sky, vec3(0.2627, 0.6780, 0.0593));
+                vec3 overcastColor = vec3(luma) * vec3(0.92, 0.96, 1.04);
+                vec3 tinted = mix(sky, overcastColor, desat) * lift;
+                tinted += vec3(0.75, 0.85, 1.0) * (flash * 0.35);
+                return max(tinted, vec3(0.0));
+            }
+            void applyWeatherMistSegment(vec3 origin, vec3 direction, float segmentBlocks,
+                    float rain, float thunder, float daylight,
+                    inout vec3 transmittance, inout vec3 inscatter) {
+                float mistDensity = atmosphereCamera.weatherFog.x > 0.0
+                    ? atmosphereCamera.weatherFog.x
+                    : (rain * 0.0032 + thunder * 0.0024);
+                if (!(mistDensity > 1.0e-5) || !(segmentBlocks > 1.0e-3)) {
+                    return;
+                }
+                float falloff = atmosphereCamera.weatherFog.y > 0.0
+                    ? atmosphereCamera.weatherFog.y : (1.0 / 260.0);
+                float span = min(segmentBlocks, 1024.0);
+                float h0 = max(origin.y - 63.0, 0.0);
+                float h1 = max(origin.y + direction.y * span - 63.0, 0.0);
+                float avgHeightFactor = 0.5 * (exp(-h0 * falloff) + exp(-h1 * falloff));
+                float mistTau = mistDensity * span * avgHeightFactor;
+                float mistTrans = exp(-mistTau);
+                float flash = max(atmosphereCamera.weatherAtmosphere.w, 0.0);
+                vec3 mistColor = mix(vec3(0.015, 0.020, 0.032), vec3(0.42, 0.46, 0.52), daylight)
+                    * mix(1.0, 0.62, thunder)
+                    + vec3(0.35, 0.42, 0.55) * flash;
+                inscatter = inscatter * mistTrans + transmittance * mistColor * (1.0 - mistTrans);
+                transmittance *= mistTrans;
+            }
             float physicalCloudShadow(vec3 worldPos, vec3 sunDir, vec3 cameraOrigin) {
                 float kh = atmosphereCamera.cloudShadow.z;
                 if (kh <= 0.0 || sunDir.y <= 0.02) {
@@ -194,11 +240,80 @@ final class RayTracingAtmosphereShader {
                     imageLoad(atmosphereTransmittance, ivec2(second, 0)).rgb,
                     fract(coordinate)), vec3(1.0)), vec3(0.0), vec3(1.0));
             }
+            // Fast secondary-bounce / reflection cloud dome evaluation backed by cloudShadowMap.
+            // Gives water, glass, and wet puddles real overhead cloud reflections at 1 texture tap.
+            vec3 evaluateReflectionClouds(vec3 worldPos, vec3 rayDir, vec3 sunDir, vec3 skyBg,
+                    float rain, float thunder, float daylight) {
+                float kh = atmosphereCamera.cloudShadow.z;
+                if (kh <= 0.0 || rayDir.y <= 0.015) {
+                    return skyBg;
+                }
+                float dh = atmosphereCamera.cloudShadow.w - worldPos.y;
+                if (dh <= 10.0) {
+                    return skyBg;
+                }
+                float tCloud = dh / rayDir.y;
+                if (tCloud > 42000.0) {
+                    return skyBg;
+                }
+                vec2 hitXZ = worldPos.xz + rayDir.xz * tCloud;
+                vec2 relQ = (hitXZ - atmosphereCamera.cloudShadow.xy) * kh;
+                vec2 uv = relQ / (2.0 * 24000.0) + 0.5;
+                if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+                    return skyBg;
+                }
+                float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+                float fade = smoothstep(0.0, 0.12, edge) * smoothstep(0.015, 0.14, rayDir.y);
+                float shadowTrans = textureLod(physicalCloudShadowMap, uv, 0.0).r;
+                float cloudAlpha = clamp((1.0 - shadowTrans) * 1.45, 0.0, 0.94) * fade;
+                if (cloudAlpha <= 0.005) {
+                    return skyBg;
+                }
+                float cosTheta = dot(rayDir, normalize(sunDir));
+                float hg = 0.25 + 0.75 * clamp(0.5 + 0.5 * cosTheta, 0.0, 1.0);
+                float directAtten = weatherDirectAttenuation(rain, thunder);
+                float flash = max(atmosphereCamera.weatherAtmosphere.w, 0.0);
+                vec3 sunT = physicalAtmosphereSunTransmittance(sunDir);
+                vec3 cloudLit = sunT * (1.25 * hg * directAtten * daylight)
+                    + mix(vec3(0.02, 0.025, 0.04), vec3(0.42, 0.47, 0.54), daylight)
+                        * mix(1.0, 0.58, max(rain * 0.65, thunder))
+                    + vec3(0.55, 0.68, 0.95) * flash;
+                float albedo = mix(0.95, 0.72, max(rain * 0.65, thunder));
+                return mix(skyBg, cloudLit * albedo, cloudAlpha);
+            }
             #else
             bool physicalAtmosphereEnabled() { return false; }
             vec3 physicalAtmosphereSky(vec3 direction, vec3 sunDirection) { return vec3(0.0); }
             vec3 physicalAtmosphereMoonSky(vec3 direction, vec3 moonDirection) { return vec3(0.0); }
             vec3 physicalAtmosphereSunTransmittance(vec3 direction) { return vec3(1.0); }
+            float weatherDirectAttenuation(float rain, float thunder) {
+                return clamp(1.0 - rain * 0.72 - thunder * 0.22, 0.06, 1.0);
+            }
+            vec3 applyWeatherSkyTint(vec3 sky, float rain, float thunder, float daylight) {
+                float desat = smoothstep(0.05, 0.90, rain * 0.85 + thunder * 0.35);
+                float lift = mix(1.0, 0.76 - 0.20 * thunder, rain) * mix(0.85, 1.0, daylight);
+                float luma = dot(sky, vec3(0.2627, 0.6780, 0.0593));
+                return max(mix(sky, vec3(luma) * vec3(0.92, 0.96, 1.04), desat) * lift, vec3(0.0));
+            }
+            void applyWeatherMistSegment(vec3 origin, vec3 direction, float segmentBlocks,
+                    float rain, float thunder, float daylight,
+                    inout vec3 transmittance, inout vec3 inscatter) {
+                float mistDensity = rain * 0.0032 + thunder * 0.0024;
+                if (!(mistDensity > 1.0e-5) || !(segmentBlocks > 1.0e-3)) return;
+                float span = min(segmentBlocks, 1024.0);
+                float h0 = max(origin.y - 63.0, 0.0);
+                float h1 = max(origin.y + direction.y * span - 63.0, 0.0);
+                float mistTau = mistDensity * span * 0.5 * (exp(-h0 / 260.0) + exp(-h1 / 260.0));
+                float mistTrans = exp(-mistTau);
+                vec3 mistColor = mix(vec3(0.015, 0.020, 0.032), vec3(0.42, 0.46, 0.52), daylight)
+                    * mix(1.0, 0.62, thunder);
+                inscatter = inscatter * mistTrans + transmittance * mistColor * (1.0 - mistTrans);
+                transmittance *= mistTrans;
+            }
+            vec3 evaluateReflectionClouds(vec3 worldPos, vec3 rayDir, vec3 sunDir, vec3 skyBg,
+                    float rain, float thunder, float daylight) {
+                return skyBg;
+            }
             #endif
             """;
 }

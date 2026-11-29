@@ -328,6 +328,7 @@ final class RayTracingDynamicInstances implements AutoCloseable {
         boolean pendingUpdate;
         float[] uploadedVertices;
         float[] uploadedMaterials;
+        int lastMaterialSlot = -1;
         long lastBlasReplacementFrame = -1L;
         private boolean closed;
 
@@ -392,8 +393,8 @@ final class RayTracingDynamicInstances implements AutoCloseable {
         boolean materialUploadNeeded = this.dynamicMaterialWritePending
             || hasChangedDynamicMaterials(frame);
         try (NativeBuffer.Mapped mapped = materialUploadNeeded ? materialBuffer.map() : null) {
-            java.nio.IntBuffer materials = mapped == null ? null : mapped.buffer().duplicate()
-                .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
+            FloatBuffer materials = mapped == null ? null : mapped.buffer().duplicate()
+                .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
             if (mapped != null) mapped.flushOnlyWrittenRanges();
             for (DynamicEntityGeometry.Instance instance : frame.instances()) {
                 long id = instance.snapshot().identity();
@@ -465,14 +466,18 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                         }
                         int base = geometry.materialLayout.highWaterTriangle() + DYNAMIC_PLACEHOLDER_TRIANGLES
                             + DYNAMIC_ITEM_MATERIAL_TRIANGLES + slot * DYNAMIC_SLOT_MATERIAL_TRIANGLES;
+                        int dynLocalBase = DYNAMIC_PLACEHOLDER_TRIANGLES
+                            + DYNAMIC_ITEM_MATERIAL_TRIANGLES + slot * DYNAMIC_SLOT_MATERIAL_TRIANGLES;
                         if (materials != null) {
                             // Each triangle retains its authored texture descriptor index;
                             // the TLAS slot must not replace skin/armor/trim layer indices.
-                            DynamicMaterialDelta.Upload upload = DynamicMaterialDelta.writeAndRemember(materials, base,
-                                cached.uploadedMaterials, mesh.materialData(), this.dynamicMaterialWritePending,
+                            boolean forceSlot = this.dynamicMaterialWritePending || cached.lastMaterialSlot != slot;
+                            DynamicMaterialDelta.Upload upload = DynamicMaterialDelta.writeAndRemember(materials, dynLocalBase,
+                                cached.uploadedMaterials, mesh.materialData(), forceSlot,
                                 mapped::flushOnlyRange);
                             this.dynamicMaterialBytes += upload.bytes();
                             cached.uploadedMaterials = upload.snapshot();
+                            cached.lastMaterialSlot = slot;
                         }
                         materialBases.put(id, base);
                         addresses.put(id, cached.bottomLevel.deviceAddress);
@@ -522,12 +527,18 @@ final class RayTracingDynamicInstances implements AutoCloseable {
                             + DYNAMIC_ITEM_MATERIAL_TRIANGLES
                             + slot * DYNAMIC_SLOT_MATERIAL_TRIANGLES
                             + DYNAMIC_PLAYER_MATERIAL_TRIANGLES;
+                        int dynLocalBase = DYNAMIC_PLACEHOLDER_TRIANGLES
+                            + DYNAMIC_ITEM_MATERIAL_TRIANGLES
+                            + slot * DYNAMIC_SLOT_MATERIAL_TRIANGLES
+                            + DYNAMIC_PLAYER_MATERIAL_TRIANGLES;
                         if (materials != null) {
-                            DynamicMaterialDelta.Upload upload = DynamicMaterialDelta.writeAndRemember(materials, base,
-                                cached.uploadedMaterials, mesh.materialData(), this.dynamicMaterialWritePending,
+                            boolean forceSlot = this.dynamicMaterialWritePending || cached.lastMaterialSlot != slot;
+                            DynamicMaterialDelta.Upload upload = DynamicMaterialDelta.writeAndRemember(materials, dynLocalBase,
+                                cached.uploadedMaterials, mesh.materialData(), forceSlot,
                                 mapped::flushOnlyRange);
                             this.dynamicMaterialBytes += upload.bytes();
                             cached.uploadedMaterials = upload.snapshot();
+                            cached.lastMaterialSlot = slot;
                         }
                         if (!reportedItemMaterial) {
                             reportedItemMaterial = true;
@@ -724,6 +735,7 @@ final class RayTracingDynamicInstances implements AutoCloseable {
             // Reactivation with the same GeometryKey is absent from changedGeometry, but
             // the replacement cache still needs an initialized material snapshot.
             if (materialData != null && (cached == null || cached.uploadedMaterials == null
+                || (cached.lastMaterialSlot >= 0 && cached.lastMaterialSlot != instance.snapshot().slot())
                 || (changedGeometry.contains(id)
                     && !java.util.Arrays.equals(cached.uploadedMaterials, materialData)))) {
                 return true;

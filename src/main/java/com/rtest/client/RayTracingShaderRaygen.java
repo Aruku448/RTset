@@ -15,6 +15,9 @@ final class RayTracingShaderRaygen {
     static final String RAYGEN_SHADER = joinShaderParts("""
             #version 460
             #extension GL_EXT_ray_tracing : require
+            #extension GL_EXT_buffer_reference : require
+            #extension GL_EXT_buffer_reference2 : require
+            #extension GL_ARB_gpu_shader_int64 : require
             // Approximate black-body color for adjustable sunlight and sky tint.
             vec3 colorTemperature(float kelvin) {
                 float temperature = clamp(kelvin, 1000.0, 20000.0) / 100.0;
@@ -30,8 +33,10 @@ final class RayTracingShaderRaygen {
             }
             layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
             layout(set = 0, binding = 1, std430) buffer Result { uint pixels[]; } result;
-            layout(set = 0, binding = 3, std430) readonly buffer Materials { uvec4 entries[]; } materials;
-            layout(set = 0, binding = 46, std430) readonly buffer MaterialPalette { vec4 entries[]; } materialPalette;
+            layout(buffer_reference, std430) readonly buffer MaterialRef { uvec4 entries[]; };
+            layout(set = 0, binding = 3, std430) readonly buffer Materials { vec4 entries[]; } materials;
+            layout(set = 0, binding = 46, std430) readonly buffer MaterialPalette { uvec4 entries[]; } materialPalette;
+            layout(set = 0, binding = 47, std430) readonly buffer SectionMaterialAddresses { uint64_t addrs[]; } sectionMaterialAddresses;
             layout(set = 0, binding = 4) uniform sampler2D blockAtlas;
             // The light tree is evaluated in raygen, so it needs the same packed PBR companion
             // textures that closest-hit uses when it resolves authored emission. Keeping this
@@ -66,6 +71,12 @@ final class RayTracingShaderRaygen {
                 vec4 pbrSettings;
                 // x = parallax depth, y = area-light emission scale, w = parallax flags.
                 vec4 pbrParallaxSettings;
+                // xyz = scene-local handheld flashlight origin, w = intensity (0 = off).
+                vec4 flashlightOrigin;
+                // xyz = normalized beam direction, w = cos(inner hotspot half-angle).
+                vec4 flashlightDirection;
+                // rgb = linear Rec.2020 beam color, w = cos(outer spill half-angle).
+                vec4 flashlightColor;
             } camera;
             layout(set = 0, binding = 6) uniform samplerCube skybox;
             layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D fsrSceneColor;
@@ -377,6 +388,27 @@ final class RayTracingShaderRaygen {
                 vec3 delta = rayDirection - sunDirection * inversesqrt(sunLengthSquared);
                 float halfSin = sin(0.5 * sunAngularRadius());
                 return dot(delta, delta) <= 4.0 * halfSin * halfSin;
+            }
+            float evaluateFlashlightBeam(vec3 lightToPointDir, float dist) {
+                float maxRange = max(camera.flashlightColor.w, 8.0);
+                if (camera.flashlightOrigin.w <= 1.0e-4 || dist >= maxRange) return 0.0;
+                float cosAngle = dot(lightToPointDir, normalize(camera.flashlightDirection.xyz));
+                vec2 cones = unpackUnorm2x16(floatBitsToUint(camera.flashlightDirection.w));
+                float cosInner = cones.x;
+                float cosOuter = cones.y;
+                if (cosAngle <= cosOuter) return 0.0;
+                // Dual-cone parabolic reflector profile: bright tight hotspot + wide soft spill halo.
+                float spill = smoothstep(cosOuter, mix(cosOuter, cosInner, 0.55), cosAngle);
+                float hotspot = smoothstep(mix(cosOuter, cosInner, 0.42), cosInner, cosAngle);
+                float bezelSoft = smoothstep(cosOuter, cosOuter + 0.018, cosAngle);
+                float beamProfile = (spill * 0.26 + hotspot * hotspot * 0.74) * bezelSoft;
+                // Inverse-square physical attenuation with near-field softening and smooth range cutoff.
+                float invSq = 1.0 / (dist * dist + 0.30);
+                float r = clamp(dist / maxRange, 0.0, 1.0);
+                float r2 = r * r;
+                float rangeWindow = max(1.0 - r2 * r2, 0.0);
+                rangeWindow *= rangeWindow;
+                return camera.flashlightOrigin.w * beamProfile * invSq * rangeWindow;
             }
             vec3 sampleSunDirection(vec3 sunDirection, vec2 sampleValue) {
                 vec3 center = normalize(sunDirection);
@@ -707,7 +739,7 @@ final class RayTracingShaderRaygen {
                         float thunder = clamp(camera.environmentState.z, 0.0, 1.0);
                         float night = clamp(camera.environmentState.w, 0.0, 1.0);
                         float daylight = 1.0 - night;
-                        float weatherVisibility = clamp(1.0 - rain * 0.55 - thunder * 0.25, 0.25, 1.0);
+                        float weatherVisibility = weatherDirectAttenuation(rain, thunder);
                         // Environment energy is authored by the RT pass, never sampled from
                         // Minecraft's baked sky/light attributes. skyBrightness only applies
                         // day/night exposure to the static skybox; the sun disk below uses the
@@ -718,17 +750,24 @@ final class RayTracingShaderRaygen {
                             vec3 skyRadiance;
                             if (physicalAtmosphereEnabled()) {
                                 // LUT is already linear Rec.2020, calibrated at sun scale 12.5.
-                                skyRadiance = throughput * physicalAtmosphereSky(rayDirection, camera.sun.xyz)
-                                    * (camera.settings.x / 12.5) * weatherVisibility;
+                                vec3 rawSky = physicalAtmosphereSky(rayDirection, camera.sun.xyz)
+                                    * (camera.settings.x / 12.5);
                                 vec3 moonDirection = vec3(camera.origin.w, camera.environment.w, camera.jitter.z);
                                 float moonIrradianceValue = moonIrradiance(camera.jitter.w);
                                 if (moonIrradianceValue > 0.0 && moonDirectionValid(moonDirection)) {
                                     // The reflected-solar Moon spectrum is an explicit approximation:
                                     // share the solved medium and scale its unit-solar response by
                                     // the phase-resolved lunar irradiance.
-                                    skyRadiance += throughput * physicalAtmosphereMoonSky(rayDirection, moonDirection)
-                                        * (moonIrradianceValue / 12.5) * weatherVisibility;
+                                    rawSky += physicalAtmosphereMoonSky(rayDirection, moonDirection)
+                                        * (moonIrradianceValue / 12.5);
                                 }
+                                vec3 tintedSky = applyWeatherSkyTint(rawSky, rain, thunder, daylight);
+                                if (bounce > 0) {
+                                    tintedSky = evaluateReflectionClouds(
+                                        pathPosition.xyz, rayDirection, camera.sun.xyz,
+                                        tintedSky, rain, thunder, daylight);
+                                }
+                                skyRadiance = throughput * tintedSky;
 #ifdef RTEST_ATMOSPHERE_LUT
                                 // Artistic PNG alpha-over, in linear Rec.2020, shared by all misses.
                                 // Decode only the PNG, never the already-linear physical LUT.
@@ -910,7 +949,7 @@ final class RayTracingShaderRaygen {
                     float thunder = clamp(camera.environmentState.z, 0.0, 1.0);
                     float night = clamp(camera.environmentState.w, 0.0, 1.0);
                     float daylight = 1.0 - night;
-                    float weatherVisibility = clamp(1.0 - rain * 0.55 - thunder * 0.25, 0.25, 1.0);
+                    float weatherVisibility = weatherDirectAttenuation(rain, thunder);
                     int sunSampleCount = bounce == 0
                         ? clamp(int(camera.right.w + 0.5), 1, 16) : 1;
                     previousSunNeeSamples = sunSampleCount;
@@ -1070,6 +1109,60 @@ final class RayTracingShaderRaygen {
                             }
                         }
                     }
+            """, """
+                    vec3 flashlightDiffuseContribution = vec3(0.0);
+                    vec3 flashlightSpecularContribution = vec3(0.0);
+                    bool flashlightHit = false;
+                    if (!reusePrimaryNee && !transmission && camera.flashlightOrigin.w > 1.0e-4) {
+                        vec3 toFlashlight = camera.flashlightOrigin.xyz - pathPosition.xyz;
+                        float flashDist = length(toFlashlight);
+                        float flashMaxRange = max(camera.flashlightColor.w, 8.0);
+                        if (flashDist > 0.06 && flashDist < flashMaxRange) {
+                            vec3 flashDir = toFlashlight / flashDist;
+                            float spotWeight = evaluateFlashlightBeam(-flashDir, flashDist);
+                            float flashCosine = max(dot(normal, flashDir), 0.0);
+                            float flashBackCosine = vegetationKind > 0.0 ? max(-dot(normal, flashDir), 0.0) : 0.0;
+                            if (spotWeight > 1.0e-5 && (flashCosine > 0.0 || flashBackCosine > 0.0)) {
+                                // Disk-jittered flashlight lens (4.5 cm radius) for natural soft shadow penumbrae.
+                                vec2 lensRand = primeSobolSample2D(
+                                    sampleBase, PRIME_SAMPLE_EFFECT_DIRECT_AREA_LIGHT, uint(bounce) + 5u);
+                                float lensR = 0.045 * sqrt(lensRand.x);
+                                float lensPhi = 6.2831853 * lensRand.y;
+                                vec3 lensUp = abs(flashDir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                                vec3 lensT = normalize(cross(lensUp, flashDir));
+                                vec3 lensB = cross(flashDir, lensT);
+                                vec3 lensPos = camera.flashlightOrigin.xyz
+                                    + (lensT * cos(lensPhi) + lensB * sin(lensPhi)) * lensR;
+                                vec3 shadowVec = lensPos - pathPosition.xyz;
+                                float shadowDist = length(shadowVec);
+                                vec3 shadowDir = shadowVec / max(shadowDist, 1.0e-5);
+                                shadowTransmittance = vec3(1.0);
+                                shadowDynamicOccluder = 0u;
+                                vec3 shadowOrigin = pathPosition.xyz + (flashCosine > 0.0 ? normal : -normal) * 0.0025;
+                                if (camera.settings.y != 0.0 && shadowDist > 0.05) {
+                                    traceRayEXT(topLevelAS, gl_RayFlagsTerminateOnFirstHitEXT, SECONDARY_RAY_MASK,
+                                        1, 1, 1, shadowOrigin, 0.001, shadowDir, max(shadowDist - 0.03, 0.001), 1);
+                                }
+                                vec3 flashVis = mix(vec3(1.0), shadowTransmittance, camera.settings.y);
+                                if (dot(flashVis, vec3(1.0)) > 1.0e-5) {
+                                    vec3 flashIrradiance = camera.flashlightColor.rgb * (spotWeight * flashVis);
+                                    if (flashCosine > 0.0) {
+                                        BsdfValue flashBsdf = evaluateBsdf(normal, viewDirection, flashDir, baseColor,
+                                            roughness, metallic, reflectivity, diffuseMaterialWeight,
+                                            diffuseProbability, specularProbability, receiverEnergy);
+                                        flashlightDiffuseContribution += flashBsdf.diffuse * (flashCosine * flashIrradiance);
+                                        flashlightSpecularContribution += max(flashBsdf.f - flashBsdf.diffuse, vec3(0.0))
+                                            * (flashCosine * flashIrradiance);
+                                    }
+                                    if (flashBackCosine > 0.0) {
+                                        flashlightDiffuseContribution += diffuseMaterialWeight * baseColor
+                                            * (1.0 - reflectivity) * (0.28 * flashBackCosine / 3.14159265) * flashIrradiance;
+                                    }
+                                    flashlightHit = true;
+                                }
+                            }
+                        }
+                    }
                     vec3 areaDirectDiffuseContribution = vec3(0.0);
                     vec3 areaDirectSpecularContribution = vec3(0.0);
                     vec3 areaSample = primeSobolSample3D(
@@ -1143,18 +1236,24 @@ final class RayTracingShaderRaygen {
                             if (emitterTransportRequired(skyVisibility, skyStaticVisibility)) {
                                 vec3 incidentSky = vec3(0.0);
                                 float skyDaylight = clamp(1.0 - camera.environmentState.w, 0.0, 1.0);
-                                float skyWeather = clamp(1.0 - clamp(camera.environmentState.y, 0.0, 1.0) * 0.55
-                                    - clamp(camera.environmentState.z, 0.0, 1.0) * 0.25, 0.25, 1.0);
+                                float skyRain = clamp(camera.environmentState.y, 0.0, 1.0);
+                                float skyThunder = clamp(camera.environmentState.z, 0.0, 1.0);
+                                float skyWeather = weatherDirectAttenuation(skyRain, skyThunder);
 #ifdef RTEST_ATMOSPHERE_LUT
                                 if (physicalAtmosphereEnabled()) {
-                                    incidentSky = physicalAtmosphereSky(sampledSkyDirection, camera.sun.xyz)
-                                        * (max(camera.settings.x, 0.0) / 12.5) * skyWeather;
+                                    vec3 rawIncidentSky = physicalAtmosphereSky(sampledSkyDirection, camera.sun.xyz)
+                                        * (max(camera.settings.x, 0.0) / 12.5);
                                     vec3 skyMoonDirection = vec3(camera.origin.w, camera.environment.w, camera.jitter.z);
                                     float skyMoonIrradiance = moonIrradiance(camera.jitter.w);
                                     if (skyMoonIrradiance > 0.0 && moonDirectionValid(skyMoonDirection)) {
-                                        incidentSky += physicalAtmosphereMoonSky(sampledSkyDirection, skyMoonDirection)
-                                            * (skyMoonIrradiance / 12.5) * skyWeather;
+                                        rawIncidentSky += physicalAtmosphereMoonSky(sampledSkyDirection, skyMoonDirection)
+                                            * (skyMoonIrradiance / 12.5);
                                     }
+                                    incidentSky = applyWeatherSkyTint(rawIncidentSky, skyRain, skyThunder, skyDaylight);
+                                    float iblCloudShadow = mix(1.0,
+                                        physicalCloudShadow(pathPosition.xyz, sampledSkyDirection, camera.origin.xyz),
+                                        0.38 * clamp(atmosphereCamera.weatherFog.w, 0.0, 1.0));
+                                    incidentSky *= iblCloudShadow;
                                     if (camera.pbrParallaxSettings.z > 0.5 && atmosphereCamera.parameters.y > 0.0) {
                                         vec3 textureSky = skySrgbToWorking(skyDecodeSrgb(
                                             textureLod(skybox, sampledSkyDirection, 0.0).rgb))
@@ -1201,19 +1300,21 @@ final class RayTracingShaderRaygen {
                         dynamicSpecularDelta += nonAreaDynamicSpecular;
                         if (cachePrimaryNee && !reusePrimaryNee) {
                             restirPrimaryNee.diffuse = sunDiffuseContribution + moonDiffuseContribution
-                                + skyDirectDiffuseContribution;
+                                + flashlightDiffuseContribution + skyDirectDiffuseContribution;
                             restirPrimaryNee.specular = sunSpecularContribution + moonSpecularContribution
-                                + skyDirectSpecularContribution;
+                                + flashlightSpecularContribution + skyDirectSpecularContribution;
                             restirPrimaryNee.dynamicDiffuse = nonAreaDynamicDiffuse;
                             restirPrimaryNee.dynamicSpecular = nonAreaDynamicSpecular;
-                            restirPrimaryNee.dynamicOccluder = sunDynamicOccluder || moonDynamicOccluder;
+                            restirPrimaryNee.dynamicOccluder = sunDynamicOccluder || moonDynamicOccluder || flashlightHit;
                             restirPrimaryNeeReady = true;
                         }
                     }
                     vec3 directDiffuseContribution = sunDiffuseContribution
-                        + moonDiffuseContribution + areaDirectDiffuseContribution + skyDirectDiffuseContribution;
+                        + moonDiffuseContribution + flashlightDiffuseContribution
+                        + areaDirectDiffuseContribution + skyDirectDiffuseContribution;
                     vec3 directSpecularContribution = sunSpecularContribution
-                        + moonSpecularContribution + areaDirectSpecularContribution + skyDirectSpecularContribution;
+                        + moonSpecularContribution + flashlightSpecularContribution
+                        + areaDirectSpecularContribution + skyDirectSpecularContribution;
                     // Suppress a secondary emitter hit only when the preceding continuous BSDF lobe
                     // could also have received that source through light-tree NEE. Perfect mirrors
                     // and dielectric transmission are delta paths: NEE has zero probability of
@@ -1232,10 +1333,10 @@ final class RayTracingShaderRaygen {
                         // diffuse/specular AOVs include these alongside area-light samples; this
                         // is not an additional unfiltered sun layer in either denoiser.
                         directDiffuseRadiance += throughput * (sunDiffuseContribution + moonDiffuseContribution
-                            + skyDirectDiffuseContribution);
+                            + flashlightDiffuseContribution + skyDirectDiffuseContribution);
                         directSpecularRadiance += throughput * (sunSpecularContribution + moonSpecularContribution
-                            + skyDirectSpecularContribution);
-                        primaryDynamicShadow = primaryDynamicShadow || sunDynamicOccluder || moonDynamicOccluder;
+                            + flashlightSpecularContribution + skyDirectSpecularContribution);
+                        primaryDynamicShadow = primaryDynamicShadow || sunDynamicOccluder || moonDynamicOccluder || flashlightHit;
                     } else if (primaryTransmissionPath) {
                         transmissionRadiance += localRadiance;
                     } else {
@@ -1630,7 +1731,7 @@ final class RayTracingShaderRaygen {
                     vec3 volumeSunDirection = camera.sun.xyz;
                     float rain = clamp(camera.environmentState.y, 0.0, 1.0);
                     float thunder = clamp(camera.environmentState.z, 0.0, 1.0);
-                    float weatherVisibility = clamp(1.0 - rain * 0.55 - thunder * 0.25, 0.25, 1.0);
+                    float weatherVisibility = weatherDirectAttenuation(rain, thunder);
                     bool physicalSegment = false;
 #ifdef RTEST_ATMOSPHERE_LUT
                     if (physicalAtmosphereEnabled()) {
@@ -1977,6 +2078,9 @@ final class RayTracingShaderRaygen {
                 vec4 dynamicParameters;
                 vec4 pbrSettings;
                 vec4 pbrParallaxSettings;
+                vec4 flashlightOrigin;
+                vec4 flashlightDirection;
+                vec4 flashlightColor;
             } camera;
             layout(set = 0, binding = 8, rg16f) uniform writeonly image2D fsrMotion;
             layout(set = 0, binding = 9, r32f) uniform writeonly image2D fsrDepth;

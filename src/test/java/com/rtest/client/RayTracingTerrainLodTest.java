@@ -46,6 +46,7 @@ public final class RayTracingTerrainLodTest {
         testLargeHierarchySelection();
         testReadyOnlyCutMatchesNativeFallbackHierarchy(material);
         testMissingAndStaleFallback(material);
+        testPartialNativeBoundaryDoesNotLeaveSeam(material);
         testGpuNativeCandidateFilter();
         testCancelsOneStaleNodeWithoutDroppingOtherWork();
         if (RayTracingTerrainLod.select(node, 0, 0, 32, 24,
@@ -550,7 +551,7 @@ public final class RayTracingTerrainLodTest {
         if (parent == null || parent.bounds().maxX() != 64.0 || parent.bounds().maxZ() != 64.0) {
             throw new AssertionError("level-2 coverage failed");
         }
-        if (hierarchy.nodes().size() != 16 + 4 + 1) {
+        if (hierarchy.nodes().size() != 16 + 4 + 1 + 1 + 1) {
             throw new AssertionError("unexpected hierarchy node count: " + hierarchy.nodes().size());
         }
     }
@@ -571,7 +572,9 @@ public final class RayTracingTerrainLodTest {
         RayTracingTerrainLod.Selection far = hierarchy.select(
             new RayTracingTerrainLod.View(10000, 10000, 10000, 1080, Math.toRadians(70)),
             hysteresis, Set.of());
-        if (!far.nodes().equals(Set.of(level2))) throw new AssertionError("far parent selection failed: " + far.nodes());
+        if (far.nodes().size() != 1 || far.nodes().iterator().next().level() < 2) {
+            throw new AssertionError("far parent selection failed: " + far.nodes());
+        }
         RayTracingTerrainLod.Selection near = hierarchy.select(
             new RayTracingTerrainLod.View(1, 1, 1, 1080, Math.toRadians(70)),
             hysteresis, Set.of(level2));
@@ -605,6 +608,60 @@ public final class RayTracingTerrainLodTest {
                 new RayTracingTerrainLod.View(0, 0, 0, 1080, Math.toRadians(70)), hysteresis, Set.of());
         if (!staleNative.nodes().isEmpty() || !staleNative.usesNativeFallback(level0)) {
             throw new AssertionError("stale native fallback missing: " + staleNative);
+        }
+    }
+
+    private static void testPartialNativeBoundaryDoesNotLeaveSeam(float[] material) {
+        // Two adjacent L1 nodes inside enterDistance:
+        // - (1, 0, 0, 0) covers chunks x=[0,1], z=[0,1] -> all 4 columns are loaded natively.
+        // - (1, 1, 0, 0) covers chunks x=[2,3], z=[0,1] -> only x=2 is loaded natively; x=3 is unloaded.
+        // Dropping (1, 1, 0, 0) because of partial native overlap would leave a 1-chunk void seam at x=3.
+        RayTracingTerrainLod.NodeKey fullKey = new RayTracingTerrainLod.NodeKey(1, 0, 0, 0);
+        RayTracingTerrainLod.NodeKey boundaryKey = new RayTracingTerrainLod.NodeKey(1, 1, 0, 0);
+        RayTracingTerrainLod.Node fullNode = RayTracingTerrainLod.buildNode(
+            fullKey, section(0, 0, 0, material), section(16, 0, 0, material),
+            section(0, 0, 16, material), section(16, 0, 16, material));
+        RayTracingTerrainLod.Node boundaryNode = RayTracingTerrainLod.buildNode(
+            boundaryKey, section(32, 0, 0, material), section(48, 0, 0, material),
+            section(32, 0, 16, material), section(48, 0, 16, material));
+        RayTracingTerrainLod.Hierarchy hierarchy = RayTracingTerrainLod.fromNodes(List.of(fullNode, boundaryNode));
+
+        Set<RayTracingTerrainLod.NodeKey> nativeLeaves = Set.of(
+            new RayTracingTerrainLod.NodeKey(0, 0, 0, 0),
+            new RayTracingTerrainLod.NodeKey(0, 1, 0, 0),
+            new RayTracingTerrainLod.NodeKey(0, 0, 0, 1),
+            new RayTracingTerrainLod.NodeKey(0, 1, 0, 1),
+            new RayTracingTerrainLod.NodeKey(0, 2, 0, 0),
+            new RayTracingTerrainLod.NodeKey(0, 2, 0, 1)
+        );
+        RayTracingTerrainLod.Selection selection = hierarchy.select(
+            new RayTracingTerrainLod.View(16, 64, 16, 1.0, Math.PI * 0.5),
+            new RayTracingTerrainLod.Hysteresis(128, 112, Double.MAX_VALUE, Double.MAX_VALUE),
+            Set.of(),
+            nativeLeaves);
+        if (selection.contains(fullKey)) {
+            throw new AssertionError("fully native-covered L1 node inside enterDistance must yield to real chunks");
+        }
+        if (!selection.contains(boundaryKey)) {
+            throw new AssertionError("partially native-covered L1 boundary node was dropped, leaving a void seam");
+        }
+
+        // L2 node with only 2 of 4 L1 children and no native coverage on the other 2 quadrants
+        // must remain selected instead of descending and leaving holes.
+        RayTracingTerrainLod.NodeKey l2Key = new RayTracingTerrainLod.NodeKey(2, 0, 0, 0);
+        RayTracingTerrainLod.Node l2Node = RayTracingTerrainLod.buildNode(
+            l2Key, section(0, 0, 0, material), section(32, 0, 0, material),
+            section(0, 0, 32, material), section(32, 0, 32, material));
+        RayTracingTerrainLod.Hierarchy partialL2 = RayTracingTerrainLod.fromNodes(
+            List.of(l2Node, fullNode, boundaryNode));
+        RayTracingTerrainLod.Selection l2Selection = partialL2.select(
+            new RayTracingTerrainLod.View(16, 64, 16, 1.0, Math.PI * 0.5),
+            new RayTracingTerrainLod.Hysteresis(128, 112, Double.MAX_VALUE, Double.MAX_VALUE),
+            Set.of(),
+            nativeLeaves);
+        if (!l2Selection.contains(l2Key)) {
+            throw new AssertionError("partially-backed L2 node descended into incomplete children, leaving a void seam: "
+                + l2Selection.nodes());
         }
     }
 

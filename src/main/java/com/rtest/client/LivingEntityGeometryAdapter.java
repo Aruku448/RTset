@@ -113,14 +113,25 @@ public final class LivingEntityGeometryAdapter {
 
     private static Identifier textureForRenderType(RenderType renderType, EntityRenderState state) {
         try {
-            RenderSetup setup = ((RenderTypeAccessor)(Object)renderType).rtest$getState();
-            Map<String, ?> bindings = ((RenderSetupAccessor)(Object)setup).rtest$getTextures();
+            RenderSetup setup = (Object)renderType instanceof RenderTypeAccessor accessor
+                ? accessor.rtest$getState()
+                : (RenderSetup)readField(renderType, RenderType.class, "state");
+            if (setup == null) {
+                return state instanceof LivingEntityRenderState living ? bodyTextures.get(living) : null;
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, ?> bindings = (Object)setup instanceof RenderSetupAccessor setupAccessor
+                ? setupAccessor.rtest$getTextures()
+                : (Map<String, ?>)readField(setup, RenderSetup.class, "textures");
+            if (bindings == null) {
+                return state instanceof LivingEntityRenderState living ? bodyTextures.get(living) : null;
+            }
             // RenderSetup may also contain auxiliary lightmap/overlay bindings. Caustica resolves
             // the entity albedo from Sampler0 explicitly; iterating values can silently select an
             // auxiliary texture and produces magenta/incorrect armor and feature layers.
             Object primary = bindings.get("Sampler0");
             if (primary != null) {
-                Identifier texture = ((RenderSetupTextureBindingAccessor)primary).rtest$getLocation();
+                Identifier texture = bindingLocation(primary);
                 if (texture != null) {
                     rememberPreparedTexture(renderType, texture);
                     return texture;
@@ -132,7 +143,7 @@ public final class LivingEntityGeometryAdapter {
                 if ("Sampler1".equals(entry.getKey()) || "Sampler2".equals(entry.getKey())) {
                     continue;
                 }
-                Identifier texture = ((RenderSetupTextureBindingAccessor)entry.getValue()).rtest$getLocation();
+                Identifier texture = bindingLocation(entry.getValue());
                 if (texture != null) {
                     rememberPreparedTexture(renderType, texture);
                     return texture;
@@ -142,6 +153,26 @@ public final class LivingEntityGeometryAdapter {
             // Keep the body texture as a compatibility fallback for custom RenderTypes.
         }
         return state instanceof LivingEntityRenderState living ? bodyTextures.get(living) : null;
+    }
+
+    private static Identifier bindingLocation(Object binding) {
+        if (binding instanceof RenderSetupTextureBindingAccessor accessor) {
+            return accessor.rtest$getLocation();
+        }
+        return binding == null ? null : (Identifier)readField(binding, binding.getClass(), "location");
+    }
+
+    private static Object readField(Object target, Class<?> owner, String fieldName) {
+        if (target == null) {
+            return null;
+        }
+        try {
+            var field = owner.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            return field.get(target);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return null;
+        }
     }
 
     /** Captures the prepared Sampler0 image/sampler pair used by vanilla for this RenderType. */
@@ -278,8 +309,21 @@ public final class LivingEntityGeometryAdapter {
             return mesh;
         }
         int slot = textureSlot(texture);
-        float[] materials = mesh.materialData().clone();
-        for (int triangle = 0; triangle < mesh.triangleCount(); triangle++) {
+        float[] src = mesh.materialData();
+        boolean needsRetag = false;
+        int triangles = mesh.triangleCount();
+        for (int triangle = 0; triangle < triangles; triangle++) {
+            int offset = triangle * 28;
+            if (src[offset + 15] > 1.5F && src[offset + 15] < 2.5F && src[offset + 24] != slot) {
+                needsRetag = true;
+                break;
+            }
+        }
+        if (!needsRetag) {
+            return mesh;
+        }
+        float[] materials = src.clone();
+        for (int triangle = 0; triangle < triangles; triangle++) {
             int offset = triangle * 28;
             if (materials[offset + 15] > 1.5F && materials[offset + 15] < 2.5F) {
                 materials[offset + 24] = slot;

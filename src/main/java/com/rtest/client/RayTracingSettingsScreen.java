@@ -42,7 +42,8 @@ public final class RayTracingSettingsScreen extends Screen {
         {
             "screen.rtest.settings.sub.lighting.sun",
             "screen.rtest.settings.sub.lighting.sky",
-            "screen.rtest.settings.sub.lighting.volumetrics"
+            "screen.rtest.settings.sub.lighting.volumetrics",
+            "screen.rtest.settings.sub.lighting.flashlight"
         },
         {
             "screen.rtest.settings.sub.pt.gi",
@@ -307,7 +308,7 @@ public final class RayTracingSettingsScreen extends Screen {
                 choice("screen.rtest.settings.primeAtmosphereEnabled", c.primeAtmosphereEnabled, List.of(true, false)),
                 number("screen.rtest.settings.atmosphereAltitudeOffsetMeters", c.atmosphereAltitudeOffsetMeters, 0.0D, 10000.0D),
                 choice("screen.rtest.settings.atmosphereDiagnostic", c.debugView, List.of(0, 10, 11)));
-            default -> List.of(
+            case 2 -> List.of(
                 choice("screen.rtest.settings.volumetricLightingEnabled", c.volumetricLightingEnabled, List.of(true, false)),
                 number("screen.rtest.settings.volumetricLightingStrength", c.volumetricLightingStrength, 0.0D, 2.0D),
                 number("screen.rtest.settings.volumetricFogDensity", c.volumetricFogDensity, 0.0D, 16.0D),
@@ -321,6 +322,17 @@ public final class RayTracingSettingsScreen extends Screen {
                 number("screen.rtest.settings.cloudAmbient", c.cloudAmbient, 0.0D, 1.0D),
                 choice("screen.rtest.settings.cloudViewSteps", c.cloudViewSteps, List.of(16, 24, 32, 48, 64)),
                 choice("screen.rtest.settings.cloudLightSteps", c.cloudLightSteps, List.of(2, 3, 5, 8, 12)));
+            default -> List.of(
+                choice("screen.rtest.settings.flashlightEnabled", c.flashlightEnabled, List.of(true, false)),
+                choice("screen.rtest.settings.flashlightMode", c.flashlightMode, List.of("held", "always")),
+                number("screen.rtest.settings.flashlightIntensity", c.flashlightIntensity, 1.0D, 120.0D),
+                number("screen.rtest.settings.flashlightRange", c.flashlightRange, 8.0D, 160.0D),
+                number("screen.rtest.settings.flashlightInnerAngle", c.flashlightInnerAngle, 3.0D, 40.0D),
+                number("screen.rtest.settings.flashlightOuterAngle", c.flashlightOuterAngle, 8.0D, 70.0D),
+                number("screen.rtest.settings.flashlightColorTemperature", c.flashlightColorTemperature, 2000.0D, 12000.0D),
+                number("screen.rtest.settings.flashlightHandOffset", c.flashlightHandOffset, 0.0D, 2.0D),
+                number("screen.rtest.settings.flashlightInertia", c.flashlightInertia, 0.0D, 2.0D),
+                number("screen.rtest.settings.flashlightVolumetricStrength", c.flashlightVolumetricStrength, 0.0D, 3.0D));
         };
     }
 
@@ -368,7 +380,8 @@ public final class RayTracingSettingsScreen extends Screen {
                 choice("screen.rtest.settings.fluidRtEnabled", c.fluidRtEnabled, List.of(true, false)));
             default -> List.of(
                 choice("screen.rtest.settings.upscaler", c.upscaler, List.of("fsr", "dlss", "dlss_rr")),
-                choice("screen.rtest.settings.fsrQuality", c.fsrQuality, List.of("native_aa", "quality_75", "quality", "balanced", "performance", "ultra_performance")));
+                choice("screen.rtest.settings.fsrQuality", c.fsrQuality, List.of("native_aa", "quality_75", "quality", "balanced", "performance", "ultra_performance")),
+                choice("screen.rtest.settings.frameGeneration", c.frameGeneration, List.of("off", "fsr3")));
         };
     }
 

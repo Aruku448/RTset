@@ -35,6 +35,7 @@ public final class MappedUploadMathTest {
     public static void main(String[] args) throws Exception {
         verifyLightPageUpload();
         verifyPbrAppendUpload();
+        verifyCoarseCompactMaterialAndZeroCopyMerge();
         Constructor<SectionGeometry> section = SectionGeometry.class.getDeclaredConstructor(
             int.class, int.class, int.class, float[].class, float[].class);
         section.setAccessible(true);
@@ -95,6 +96,42 @@ public final class MappedUploadMathTest {
         if (adjacent.size() != 1 || adjacent.getFirst()[1] != 256L * 112) throw new AssertionError("adjacent upload batching");
         System.out.println("Mapped material write/flush coverage passed (no Vulkan allocation or GPU flush performed)");
         if (java.util.Arrays.asList(args).contains("--gpu")) MappedUploadGpuTest.run();
+    }
+
+    private static void verifyCoarseCompactMaterialAndZeroCopyMerge() throws Exception {
+        float[] coarseMat = new float[28];
+        coarseMat[0] = 1.0F; coarseMat[1] = 1.0F; coarseMat[2] = 1.0F; coarseMat[3] = 1.0F;
+        coarseMat[5] = 1.0F;
+        coarseMat[8] = 0.1F; coarseMat[9] = 0.2F;
+        coarseMat[10] = 0.3F; coarseMat[11] = 0.4F;
+        coarseMat[12] = 0.5F; coarseMat[13] = 0.6F;
+        coarseMat[15] = 1.0F;
+        coarseMat[22] = 1.25F;
+        coarseMat[27] = 1.0F;
+        int[] packedCoarse = MaterialPalette.global().packCoarseSection(coarseMat);
+        if (packedCoarse == null || packedCoarse.length != MaterialPalette.COARSE_GPU_INTS_PER_TRIANGLE) {
+            throw new AssertionError("Expected 4 ints/tri for coarse material");
+        }
+        int palIdx = packedCoarse[3];
+        var entriesBuf = java.nio.IntBuffer.allocate((palIdx + 1) * MaterialPalette.PALETTE_FLOATS_PER_ENTRY);
+        MaterialPalette.global().copyRange(0, palIdx + 1, entriesBuf);
+        int unpackedTint = entriesBuf.get(palIdx * MaterialPalette.PALETTE_FLOATS_PER_ENTRY + 18);
+        if (unpackedTint != 0xFFFFFFFF) {
+            throw new AssertionError("Coarse palette entry did not preserve 0xFFFFFFFF tint in pal4.z");
+        }
+        Constructor<SectionGeometry> sectionCtor = SectionGeometry.class.getDeclaredConstructor(
+            int.class, int.class, int.class, float[].class, float[].class);
+        sectionCtor.setAccessible(true);
+        float[] triA = {0, 0, 0, 1, 0, 0, 0, 0, 1};
+        float[] matA = coarseMat.clone();
+        SectionGeometry s0 = sectionCtor.newInstance(0, 0, 0, triA, matA);
+        SectionGeometry s1 = sectionCtor.newInstance(16, 0, 0, triA, matA);
+        List<SectionGeometry> merged = SectionGeometry.mergeRegions(List.of(s0, s1), 64, 0);
+        if (merged.size() != 1 || merged.getFirst().materialData.length != 0
+            || merged.getFirst().triangleCount() != 2
+            || merged.getFirst().cachedEmitters.count != 2) {
+            throw new AssertionError("Merged region must drop float[totalM] and merge child emitters");
+        }
     }
 
     private static void verifyPbrAppendUpload() throws Exception {

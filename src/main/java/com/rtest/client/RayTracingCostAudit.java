@@ -49,7 +49,7 @@ final class RayTracingCostAudit {
                 "if (true) break; // audit: remove surface solar NEE, retain environment disk");
         }
         if (profile == Profile.NO_MOON) {
-            source = replace(source, "if (moonIrradiance(camera.jitter.w) > 0.0 && moonDirectionValid(moonDirection)) {",
+            source = replace(source, "if (!reusePrimaryNee && moonIrradiance(camera.jitter.w) > 0.0 && moonDirectionValid(moonDirection)) {",
                 "if (false) { // audit: remove surface lunar NEE");
         }
         if (profile == Profile.NO_AREA) {
@@ -86,8 +86,8 @@ final class RayTracingCostAudit {
         if (profile == Profile.SUN_VISIBILITY) {
             // Compare the SAME shadow queries at direct and mirror hits, independent of RGB
             // BSDF response. Delta mirror vertices keep their original continuation geometry.
-            source = replace(source, "vec3 sunDiffuseContribution = vec3(0.0);",
-                "vec3 auditSunVisibility = vec3(0.0);\nvec3 sunDiffuseContribution = vec3(0.0);");
+            source = replace(source, "vec3 sunDiffuseContribution = reusePrimaryNee ? restirPrimaryNee.diffuse : vec3(0.0);",
+                "vec3 auditSunVisibility = vec3(0.0);\nvec3 sunDiffuseContribution = reusePrimaryNee ? restirPrimaryNee.diffuse : vec3(0.0);");
             source = replace(source, "bool sampleSunDynamic = shadowDynamicOccluder != 0u;",
                 "auditSunVisibility += shadowFactor / float(sunSampleCount);\n"
                     + "bool sampleSunDynamic = shadowDynamicOccluder != 0u;");

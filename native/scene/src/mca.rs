@@ -1,7 +1,7 @@
 //! Native Rust Anvil (.mca) reader, streaming NBT `block_states` parser, and parallel
 //! multi-section node-level Binary Greedy Meshing builder.
 
-use crate::lod::{greedy_mesh_grid, LodMesh, VoxelPaletteEntry, SECTION_SIZE};
+use crate::lod::{greedy_mesh_grid_padded, LodMesh, VoxelPaletteEntry, SECTION_SIZE};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -130,7 +130,7 @@ pub fn import_mca_region(
                     }
                     _ => return None,
                 }
-                let target_level = target_level.clamp(0, 2);
+                let target_level = target_level.clamp(0, 4);
                 parse_chunk_sections(&decompressed, cx, cz, target_level, block_table)
             })
             .collect();
@@ -149,11 +149,11 @@ pub fn import_mca_region(
             }
         }
 
-        let bucket_vec: Vec<(NodeKey, Vec<DownsampledSection>)> = buckets.into_iter().collect();
-        bucket_vec
-            .into_par_iter()
-            .filter_map(|(key, secs)| {
-                let mesh = build_node_from_downsampled(key, &secs);
+        let keys: Vec<NodeKey> = buckets.keys().copied().collect();
+        keys.into_par_iter()
+            .filter_map(|key| {
+                let secs = buckets.get(&key)?;
+                let mesh = build_node_from_downsampled(key, secs, &buckets);
                 if mesh.vertices.is_empty() {
                     None
                 } else {
@@ -164,16 +164,51 @@ pub fn import_mca_region(
     })
 }
 
-fn build_node_from_downsampled(key: NodeKey, secs: &[DownsampledSection]) -> LodMesh {
+fn intern_palette_entry(
+    mut entry: VoxelPaletteEntry,
+    level: i32,
+    palette: &mut Vec<VoxelPaletteEntry>,
+    lookup: &mut HashMap<(u32, u32), u16>,
+) -> u16 {
+    if (entry.rgba >> 24) == 0 {
+        return 0;
+    }
+    if level >= 3 {
+        // Gentle rounded 5-bit quantization only on far L3/L4 so greedy quads merge
+        // cleanly without darkening or banding L1/L2.
+        let r = (((entry.rgba >> 16) & 0xFF).saturating_add(4) & 0xF8).min(0xFF);
+        let g = (((entry.rgba >> 8) & 0xFF).saturating_add(4) & 0xF8).min(0xFF);
+        let b = ((entry.rgba & 0xFF).saturating_add(4) & 0xF8).min(0xFF);
+        entry.rgba = (entry.rgba & 0xFF00_0000) | (r << 16) | (g << 8) | b;
+    }
+    if let Some(&existing) = lookup.get(&(entry.rgba, entry.flags)) {
+        existing
+    } else if palette.len() < u16::MAX as usize {
+        let new_id = palette.len() as u16;
+        palette.push(entry);
+        lookup.insert((entry.rgba, entry.flags), new_id);
+        new_id
+    } else {
+        0
+    }
+}
+
+fn build_node_from_downsampled(
+    key: NodeKey,
+    secs: &[DownsampledSection],
+    all_buckets: &HashMap<NodeKey, Vec<DownsampledSection>>,
+) -> LodMesh {
     let span = 1usize << key.level;
     let sub_dim = SECTION_SIZE >> key.level;
     let node_dim = span * sub_dim; // 16 for both level 1 (2*8) and level 2 (4*4)
+    let pdim = node_dim + 2;
     let scale = (1usize << key.level) as f32;
 
-    let mut grid = vec![0u16; node_dim * node_dim * node_dim];
+    let mut padded = vec![0u16; pdim * pdim * pdim];
     let mut palette = Vec::with_capacity(64);
     palette.push(VoxelPaletteEntry { rgba: 0, flags: 0 });
     let mut lookup: HashMap<(u32, u32), u16> = HashMap::with_capacity(64);
+    let pidx = |x: usize, y: usize, z: usize| -> usize { (y * pdim + z) * pdim + x };
 
     for sec in secs {
         let lx = sec.cx.rem_euclid(span as i32) as usize;
@@ -186,36 +221,92 @@ fn build_node_from_downsampled(key: NodeKey, secs: &[DownsampledSection]) -> Lod
         for gy in 0..sub_dim {
             for gz in 0..sub_dim {
                 for gx in 0..sub_dim {
-                    let mut entry = sec.cells[(gy * sub_dim + gz) * sub_dim + gx];
-                    if (entry.rgba >> 24) == 0 {
-                        continue;
+                    let entry = sec.cells[(gy * sub_dim + gz) * sub_dim + gx];
+                    let id = intern_palette_entry(entry, key.level, &mut palette, &mut lookup);
+                    if id != 0 {
+                        padded[pidx(bx + gx + 1, by + gy + 1, bz + gz + 1)] = id;
                     }
-                    if key.level >= 2 {
-                        // Quantize far-LOD RGB to 4-bit channels so similar rock/foliage/soil
-                        // variants coalesce into larger Binary Greedy Meshing quads.
-                        entry.rgba = (entry.rgba & 0x00F0_F0F0) | 0xFF00_0000;
-                    }
-                    let id = if let Some(&existing) = lookup.get(&(entry.rgba, entry.flags)) {
-                        existing
-                    } else {
-                        if palette.len() >= u16::MAX as usize {
-                            continue;
-                        }
-                        let new_id = palette.len() as u16;
-                        palette.push(entry);
-                        lookup.insert((entry.rgba, entry.flags), new_id);
-                        new_id
-                    };
-                    let nx = bx + gx;
-                    let ny = by + gy;
-                    let nz = bz + gz;
-                    grid[(ny * node_dim + nz) * node_dim + nx] = id;
                 }
             }
         }
     }
 
-    let mut mesh = greedy_mesh_grid(&grid, &palette, node_dim, scale);
+    // Populate the 1-voxel border from the 6 neighboring LOD nodes in the same region
+    // so hidden interior faces between adjacent nodes are culled.
+    let neighbor_dirs: [(i32, i32, i32); 6] = [
+        (-1, 0, 0),
+        (1, 0, 0),
+        (0, -1, 0),
+        (0, 1, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+    ];
+    for (dx, dy, dz) in neighbor_dirs {
+        let nkey = NodeKey {
+            level: key.level,
+            x: key.x + dx,
+            y: key.y + dy,
+            z: key.z + dz,
+        };
+        let Some(nsecs) = all_buckets.get(&nkey) else {
+            continue;
+        };
+        for sec in nsecs {
+            let lx = sec.cx.rem_euclid(span as i32) as usize;
+            let ly = sec.sy.rem_euclid(span as i32) as usize;
+            let lz = sec.cz.rem_euclid(span as i32) as usize;
+            if dx == -1 && lx != span - 1 { continue; }
+            if dx == 1 && lx != 0 { continue; }
+            if dy == -1 && ly != span - 1 { continue; }
+            if dy == 1 && ly != 0 { continue; }
+            if dz == -1 && lz != span - 1 { continue; }
+            if dz == 1 && lz != 0 { continue; }
+
+            let bx = lx * sub_dim;
+            let by = ly * sub_dim;
+            let bz = lz * sub_dim;
+
+            if dx != 0 {
+                let src_x = if dx == -1 { sub_dim - 1 } else { 0 };
+                let dst_x = if dx == -1 { 0 } else { node_dim + 1 };
+                for gy in 0..sub_dim {
+                    for gz in 0..sub_dim {
+                        let entry = sec.cells[(gy * sub_dim + gz) * sub_dim + src_x];
+                        let id = intern_palette_entry(entry, key.level, &mut palette, &mut lookup);
+                        if id != 0 {
+                            padded[pidx(dst_x, by + gy + 1, bz + gz + 1)] = id;
+                        }
+                    }
+                }
+            } else if dy != 0 {
+                let src_y = if dy == -1 { sub_dim - 1 } else { 0 };
+                let dst_y = if dy == -1 { 0 } else { node_dim + 1 };
+                for gz in 0..sub_dim {
+                    for gx in 0..sub_dim {
+                        let entry = sec.cells[(src_y * sub_dim + gz) * sub_dim + gx];
+                        let id = intern_palette_entry(entry, key.level, &mut palette, &mut lookup);
+                        if id != 0 {
+                            padded[pidx(bx + gx + 1, dst_y, bz + gz + 1)] = id;
+                        }
+                    }
+                }
+            } else {
+                let src_z = if dz == -1 { sub_dim - 1 } else { 0 };
+                let dst_z = if dz == -1 { 0 } else { node_dim + 1 };
+                for gy in 0..sub_dim {
+                    for gx in 0..sub_dim {
+                        let entry = sec.cells[(gy * sub_dim + src_z) * sub_dim + gx];
+                        let id = intern_palette_entry(entry, key.level, &mut palette, &mut lookup);
+                        if id != 0 {
+                            padded[pidx(bx + gx + 1, by + gy + 1, dst_z)] = id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut mesh = greedy_mesh_grid_padded(&padded, &palette, node_dim, scale);
     if !mesh.vertices.is_empty() {
         let world_size = (span * SECTION_SIZE) as f32;
         let ox = key.x as f32 * world_size;
@@ -434,11 +525,19 @@ fn parse_single_section(
     let raw_longs = cur.data.get(long_start..long_start + long_count * 8)?;
 
     let mut any_solid = false;
+    let min_solid = if step >= 4 { (step * step) / 4 } else { 1 };
+    let mut counts_idx = [0usize; 16];
+    let mut counts_wt = [0u32; 16];
     for gy in 0..sub_dim {
         for gz in 0..sub_dim {
             for gx in 0..sub_dim {
-                'cell: for dy in 0..step {
+                // Voxy-style surface-weighted majority vote across the top occupied layers.
+                let mut used = 0usize;
+                let mut total_solid = 0usize;
+                let mut top_y = usize::MAX;
+                for dy in (0..step).rev() {
                     let y = gy * step + dy;
+                    let mut layer_solid = 0usize;
                     for dz in 0..step {
                         let z = gz * step + dz;
                         for dx in 0..step {
@@ -463,12 +562,52 @@ fn parse_single_section(
                             let pal_idx = ((word >> bit_off) & mask) as usize;
                             if let Some(&entry) = palette.get(pal_idx) {
                                 if (entry.rgba >> 24) != 0 {
-                                    cells[(gy * sub_dim + gz) * sub_dim + gx] = entry;
-                                    any_solid = true;
-                                    break 'cell;
+                                    layer_solid += 1;
+                                    total_solid += 1;
+                                    if top_y == usize::MAX {
+                                        top_y = dy;
+                                    }
+                                    let w = if dy == top_y { 3u32 } else { 1u32 };
+                                    let mut found = false;
+                                    for k in 0..used {
+                                        if counts_idx[k] == pal_idx {
+                                            counts_wt[k] += w;
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    if !found && used < counts_idx.len() {
+                                        counts_idx[used] = pal_idx;
+                                        counts_wt[used] = w;
+                                        used += 1;
+                                    }
                                 }
                             }
                         }
+                    }
+                    if top_y != usize::MAX && top_y.saturating_sub(dy) >= 1 && layer_solid > 0 {
+                        break;
+                    }
+                }
+                if total_solid >= min_solid {
+                    let mut best_wt = 0u32;
+                    let mut best_pal = 0usize;
+                    for k in 0..used {
+                        if counts_wt[k] > best_wt {
+                            best_wt = counts_wt[k];
+                            best_pal = counts_idx[k];
+                        }
+                    }
+                    if best_wt > 0 {
+                        let mut chosen = palette[best_pal];
+                        // Record the exact top-most occupied sub-voxel layer for water so L1..L4
+                        // ocean/lake surfaces align to the exact real blockY + 8/9 elevation.
+                        if ((chosen.flags >> 3) & 0x7) == 1 && top_y < step {
+                            let sub_drop = (step - 1 - top_y).min(15) as u32;
+                            chosen.rgba = ((sub_drop + 1) << 24) | (chosen.rgba & 0x00FF_FFFF);
+                        }
+                        cells[(gy * sub_dim + gz) * sub_dim + gx] = chosen;
+                        any_solid = true;
                     }
                 }
             }

@@ -59,6 +59,31 @@ final class RayTracingShaderCommon {
                 float h11 = pbrHeightWrappedTexel(offset, width, x1, y1);
                 return mix(mix(h00, h10, blend.x), mix(h01, h11, blend.x), blend.y);
             }
+            vec4 pbrReadNormalBilinear(uint offset, uint width, uint height, float u, float v) {
+                if (offset == 0xffffffffu || width == 0u || height == 0u) {
+                    return vec4(0.5, 0.5, 1.0, 1.0);
+                }
+                uint frameHeight = height > width ? width : height;
+                uint frameCount = height > width ? max(height / frameHeight, 1u) : 1u;
+                uint frame = frameCount > 1u ? ((floatBitsToUint(camera.random.w) / 2u) % frameCount) : 0u;
+                uint frameYOffset = frame * frameHeight;
+                vec2 texelPos = fract(vec2(u, v)) * vec2(width, frameHeight) - vec2(0.5);
+                ivec2 texel00 = ivec2(floor(texelPos));
+                vec2 blend = fract(texelPos);
+                uint x0 = uint(pbrWrapTexel(texel00.x, int(width)));
+                uint y0 = uint(pbrWrapTexel(texel00.y, int(frameHeight))) + frameYOffset;
+                uint x1 = x0 + 1u == width ? 0u : x0 + 1u;
+                uint y1 = (y0 - frameYOffset + 1u == frameHeight ? 0u : y0 - frameYOffset + 1u) + frameYOffset;
+                uint p00 = pbrData.values[offset + y0 * width + x0];
+                uint p10 = pbrData.values[offset + y0 * width + x1];
+                uint p01 = pbrData.values[offset + y1 * width + x0];
+                uint p11 = pbrData.values[offset + y1 * width + x1];
+                vec4 c00 = vec4(float((p00 >> 16u) & 0xffu), float((p00 >> 8u) & 0xffu), float(p00 & 0xffu), 255.0) / 255.0;
+                vec4 c10 = vec4(float((p10 >> 16u) & 0xffu), float((p10 >> 8u) & 0xffu), float(p10 & 0xffu), 255.0) / 255.0;
+                vec4 c01 = vec4(float((p01 >> 16u) & 0xffu), float((p01 >> 8u) & 0xffu), float(p01 & 0xffu), 255.0) / 255.0;
+                vec4 c11 = vec4(float((p11 >> 16u) & 0xffu), float((p11 >> 8u) & 0xffu), float(p11 & 0xffu), 255.0) / 255.0;
+                return mix(mix(c00, c10, blend.x), mix(c01, c11, blend.x), blend.y);
+            }
             vec2 pbrWrapCoord(vec2 coord) {
                 return fract(coord);
             }
@@ -225,18 +250,17 @@ final class RayTracingShaderCommon {
                 float u = (atlasUv.x - u0) / max(u1 - u0, 0.000001);
                 float v = (atlasUv.y - v0) / max(v1 - v0, 0.000001);
                 if (normalOffset != 0xffffffffu) {
-                    uint pixel = pbrReadPixel(normalOffset, normalWidth, normalHeight, u, v);
-                    vec2 normalXY = vec2(
-                        float((pixel >> 16u) & 0xffu) / 127.5 - 1.0,
-                        float((pixel >> 8u) & 0xffu) / 127.5 - 1.0);
+                    vec4 normSample = pbrReadNormalBilinear(normalOffset, normalWidth, normalHeight, u, v);
+                    vec2 normalXY = normSample.xy * (255.0 / 127.5) - vec2(1.0);
                     float normalZ;
                     if (format == PBR_FORMAT_LAB) {
                         normalZ = sqrt(max(1.0 - dot(normalXY, normalXY), 0.0));
                         if ((features & PBR_FEATURE_TEXTURE_AO) != 0u) {
+                            uint pixel = pbrReadPixel(normalOffset, normalWidth, normalHeight, u, v);
                             textureAo = float(pixel & 0xffu) / 255.0;
                         }
                     } else {
-                        normalZ = float(pixel & 0xffu) / 127.5 - 1.0;
+                        normalZ = normSample.z * (255.0 / 127.5) - 1.0;
                     }
                     float normalStrength = clamp(camera.pbrSettings.y, 0.0, 3.0);
                     normalXY *= normalStrength;

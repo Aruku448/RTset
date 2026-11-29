@@ -115,6 +115,59 @@ final class RayTracingLightTree {
         return buildLocalSubtree(count, localTriangles, floats);
     }
 
+    /** Rebuilds one local light subtree by merging child subtrees without unpacking 28-float material arrays. */
+    static SectionEmitters mergeSectionEmitters(
+        List<SectionEmitters> children,
+        float[] dx,
+        float[] dy,
+        float[] dz,
+        int[] triOffsets
+    ) {
+        int totalCount = 0;
+        for (SectionEmitters ce : children) {
+            totalCount = Math.min(65535, totalCount + ce.count);
+        }
+        if (totalCount == 0) return SectionEmitters.EMPTY;
+        int[] localTriangles = new int[totalCount];
+        float[] floats = new float[totalCount * SECTION_EMITTER_STRIDE];
+        int count = 0;
+        for (int i = 0; i < children.size() && count < totalCount; i++) {
+            SectionEmitters ce = children.get(i);
+            if (ce.count == 0) continue;
+            int[] w = ce.localWords;
+            int localNodeCount = w[0];
+            int k = w[1];
+            int emittersOff = LOCAL_HEADER_WORDS + localNodeCount * NODE_WORDS + 2 * localNodeCount;
+            int sortedTriOff = emittersOff + k * EMITTER_WORDS + k;
+            int sortedPackedOff = sortedTriOff + k;
+            float ox = dx[i], oy = dy[i], oz = dz[i];
+            int triOff = triOffsets[i];
+            for (int e = 0; e < k && count < totalCount; e++) {
+                int packed = w[sortedPackedOff + e];
+                int c = emittersOff + packed * EMITTER_WORDS;
+                int f = count * SECTION_EMITTER_STRIDE;
+                localTriangles[count++] = w[sortedTriOff + e] + triOff;
+                floats[f]     = Float.intBitsToFloat(w[c]) + ox;
+                floats[f + 1] = Float.intBitsToFloat(w[c + 1]) + oy;
+                floats[f + 2] = Float.intBitsToFloat(w[c + 2]) + oz;
+                floats[f + 3] = Float.intBitsToFloat(w[c + 4]);
+                floats[f + 4] = Float.intBitsToFloat(w[c + 5]);
+                floats[f + 5] = Float.intBitsToFloat(w[c + 6]);
+                floats[f + 6] = Float.intBitsToFloat(w[c + 8]);
+                floats[f + 7] = Float.intBitsToFloat(w[c + 9]);
+                floats[f + 8] = Float.intBitsToFloat(w[c + 10]);
+                floats[f + 9] = Float.intBitsToFloat(w[c + 12]);
+                floats[f + 10] = Float.intBitsToFloat(w[c + 13]);
+                floats[f + 11] = Float.intBitsToFloat(w[c + 14]);
+                floats[f + 12] = Float.intBitsToFloat(w[c + 3]);
+                floats[f + 13] = Float.intBitsToFloat(w[c + 7]);
+                floats[f + 14] = Float.intBitsToFloat(w[c + 11]);
+            }
+        }
+        if (count == 0) return SectionEmitters.EMPTY;
+        return buildLocalSubtree(count, localTriangles, floats);
+    }
+
     private static SectionEmitters buildLocalSubtree(int k, int[] localTriangles, float[] floats) {
         float[] min = {Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY};
         float[] max = {Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY};
@@ -253,6 +306,13 @@ final class RayTracingLightTree {
             if (old == next) continue;
             if (old.originX != next.originX || old.originY != next.originY || old.originZ != next.originZ
                     || !Arrays.equals(old.emissiveTriangles, next.emissiveTriangles)) return false;
+            if (old.materialData.length == 0 || next.materialData.length == 0) {
+                if (!Arrays.equals(old.cachedEmitters.localWords, next.cachedEmitters.localWords)
+                        || !Arrays.equals(old.compactMaterialData(), next.compactMaterialData())) {
+                    return false;
+                }
+                continue;
+            }
             for (int triangle : next.emissiveTriangles) {
                 for (int v = triangle * 9; v < triangle * 9 + 9; v++) {
                     if (Float.floatToRawIntBits(old.vertices[v]) != Float.floatToRawIntBits(next.vertices[v])) return false;

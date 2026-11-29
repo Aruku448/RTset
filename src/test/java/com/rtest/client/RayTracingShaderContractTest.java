@@ -91,6 +91,17 @@ public final class RayTracingShaderContractTest {
     }
 
     private static void assertOpaqueHitFastPaths() {
+        for (String stage : new String[] {
+                RayTracingShaders.RAYGEN_SHADER,
+                RayTracingShaders.CLOSEST_HIT_SHADER,
+                RayTracingShaders.ANY_HIT_SHADER,
+                RayTracingShaders.SHADOW_ANY_HIT_SHADER}) {
+            int prevParams = stage.indexOf("vec4 previousParameters;");
+            int dynParams = stage.indexOf("vec4 dynamicParameters;");
+            if (!(prevParams >= 0 && dynParams > prevParams)) {
+                throw new AssertionError("Camera UBO layout mismatch: previousParameters must precede dynamicParameters");
+            }
+        }
         String primary = RayTracingShaders.ANY_HIT_SHADER;
         int primaryReturn = primary.indexOf("if (uv2.z <= 0.5) {");
         int primaryUv = primary.indexOf("vec2 uv =");
@@ -393,7 +404,7 @@ public final class RayTracingShaderContractTest {
             "if (bounce == 0) {\n            // Only directly visible emission is deterministic and bypasses NRD.\n            emissionRadiance += throughput * emissiveContribution;");
         require(RayTracingShaders.CLOSEST_HIT_SHADER, "samplePbr(pbrMapIndex, uv, tangentNormal");
         require(RayTracingShaders.CLOSEST_HIT_SHADER, "bool transmissiveMaterial = surface.w > 1.0 || optical.w > 1.001;");
-        require(RayTracingShaders.CLOSEST_HIT_SHADER, "transmissiveMaterial ? transmissionSide : -materials.entries[materialIndex + 1u].w");
+        require(RayTracingShaders.CLOSEST_HIT_SHADER, "transmissiveMaterial ? transmissionSide : -pal0.w");
         require(RayTracingShaders.CLOSEST_HIT_SHADER, "localPosition.w carries atlas coverage/opacity as transmission opacity");
         require(RayTracingShaders.CLOSEST_HIT_SHADER,
             "(uv2.w > 0.5 ? textureSample.a : 1.0) * tint.a, 0.0, 1.0);");

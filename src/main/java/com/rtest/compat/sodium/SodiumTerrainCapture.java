@@ -4,13 +4,7 @@ import com.rtest.client.SodiumTerrainMeshCache;
 import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
 import net.caffeinemc.mods.sodium.client.render.model.MutableQuadViewImpl;
 import net.caffeinemc.mods.sodium.client.render.texture.SpriteFinderCache;
-import net.minecraft.client.model.geom.builders.UVPair;
-import net.minecraft.client.renderer.Sheets;
-import net.neoforged.neoforge.client.model.quad.BakedColors;
-import net.neoforged.neoforge.client.model.quad.BakedNormals;
-import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.world.level.block.state.BlockState;
-import org.joml.Vector3f;
 
 /** Optional adapter; only the gated Sodium mixins load this class. */
 public final class SodiumTerrainCapture {
@@ -36,17 +30,25 @@ public final class SodiumTerrainCapture {
                 build.fail(SodiumTerrainMeshCache.Failure.INVALID_QUAD);
                 return;
             }
-            // Sodium has applied model offsets, transforms and biome tint here. Its AO and
-            // light values are separate from color and must not enter the RT material.
-            BakedQuad geometry = new BakedQuad(
-                position(vertices[0]), position(vertices[1]), position(vertices[2]), position(vertices[3]),
-                uv(vertices[0]), uv(vertices[1]), uv(vertices[2]), uv(vertices[3]), quad.getLightFace(),
-                new BakedQuad.MaterialInfo(sprite, layer, Sheets.cutoutItemSheet(), -1, false,
-                    quad.emissive() ? 15 : 0),
-                BakedNormals.UNSPECIFIED, BakedColors.DEFAULT);
-            build.append(new SodiumTerrainMeshCache.Quad(state, geometry,
-                rgb(vertices[0].color), rgb(vertices[1].color), rgb(vertices[2].color), rgb(vertices[3].color),
-                build.modelHasAuthoredEmission()));
+            ChunkVertexEncoder.Vertex v0 = vertices[0], v1 = vertices[1], v2 = vertices[2], v3 = vertices[3];
+            validateVertex(v0);
+            validateVertex(v1);
+            validateVertex(v2);
+            validateVertex(v3);
+            int emission = quad instanceof SodiumQuadEmissionView view
+                ? view.rtest$getLightEmission()
+                : (quad.emissive() ? 15 : 0);
+            build.appendPrimitive(
+                state,
+                sprite,
+                quad.getLightFace(),
+                layer.translucent(),
+                build.modelHasAuthoredEmission(),
+                emission,
+                v0.x, v0.y, v0.z, v0.u, v0.v, rgb(v0.color),
+                v1.x, v1.y, v1.z, v1.u, v1.v, rgb(v1.color),
+                v2.x, v2.y, v2.z, v2.u, v2.v, rgb(v2.color),
+                v3.x, v3.y, v3.z, v3.u, v3.v, rgb(v3.color));
         } catch (RuntimeException | LinkageError exception) {
             build.fail(SodiumTerrainMeshCache.Failure.CAPTURE_EXCEPTION);
             if (REPORTED_FAILURE.compareAndSet(false, true)) {
@@ -56,16 +58,11 @@ public final class SodiumTerrainCapture {
         }
     }
 
-    private static Vector3f position(ChunkVertexEncoder.Vertex v) {
-        if (!Float.isFinite(v.x) || !Float.isFinite(v.y) || !Float.isFinite(v.z)) {
+    private static void validateVertex(ChunkVertexEncoder.Vertex v) {
+        if (!Float.isFinite(v.x) || !Float.isFinite(v.y) || !Float.isFinite(v.z)
+            || !Float.isFinite(v.u) || !Float.isFinite(v.v)) {
             throw new IllegalArgumentException("Non-finite Sodium vertex");
         }
-        return new Vector3f(v.x, v.y, v.z);
-    }
-
-    private static long uv(ChunkVertexEncoder.Vertex v) {
-        if (!Float.isFinite(v.u) || !Float.isFinite(v.v)) throw new IllegalArgumentException("Non-finite Sodium UV");
-        return UVPair.pack(v.u, v.v);
     }
 
     private static int rgb(int abgr) {

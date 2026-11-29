@@ -1,6 +1,6 @@
 package com.rtest.client;
 
-import java.nio.IntBuffer;
+import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -74,25 +74,21 @@ public final class DynamicUploadBatchTest {
     }
 
     private static void checkDelta(float[] previous, float[] current, boolean force) {
-        int base = 2, gpuStride = MaterialPalette.GPU_INTS_PER_TRIANGLE, prefix = base * gpuStride;
-        int triCount = current.length / 28;
-        int gpuLen = triCount * gpuStride;
-        int[] actual = new int[prefix + gpuLen + gpuStride];
-        Arrays.fill(actual, 0x12345678);
+        int base = 2, stride = RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TRIANGLE, prefix = base * stride;
+        float[] actual = new float[prefix + current.length + stride];
+        Arrays.fill(actual, 999.0F);
         if (previous != null && previous.length == current.length) {
-            int[] prevCompact = MaterialPalette.global().packSection(previous);
-            System.arraycopy(prevCompact, 0, actual, prefix, prevCompact.length);
+            System.arraycopy(previous, 0, actual, prefix, previous.length);
         }
-        int[] reference = actual.clone();
-        int[] currCompact = MaterialPalette.global().packSection(current);
-        System.arraycopy(currCompact, 0, reference, prefix, currCompact.length);
+        float[] reference = actual.clone();
+        System.arraycopy(current, 0, reference, prefix, current.length);
         List<long[]> ranges = new ArrayList<>();
-        long bytes = DynamicMaterialDelta.write(IntBuffer.wrap(actual), base, previous, current,
+        long bytes = DynamicMaterialDelta.write(FloatBuffer.wrap(actual), base, previous, current,
             force, (offset, size) -> ranges.add(new long[] {offset, size}));
         require(Arrays.equals(actual, reference), "diff must equal full upload including guards");
         long sum = 0, end = (long)prefix * 4;
         for (long[] range : ranges) {
-            require(range[0] >= end && range[1] > 0 && range[0] + range[1] <= (long)(prefix + gpuLen) * 4,
+            require(range[0] >= end && range[1] > 0 && range[0] + range[1] <= (long)(prefix + current.length) * 4,
                 "dirty range bounds");
             end = range[0] + range[1];
             sum += range[1];
@@ -100,12 +96,12 @@ public final class DynamicUploadBatchTest {
         require(sum == bytes, "byte accounting");
         if (!force && previous != null && Arrays.equals(previous, current)) require(bytes == 0, "unchanged skip");
         if (force || previous == null || previous.length != current.length)
-            require(bytes == (long)gpuLen * 4, "forced/full publication");
+            require(bytes == (long)current.length * 4, "forced/full publication");
     }
     private static void checkSnapshotReuse() {
         float[] snapshot = null;
         float[] current = new float[28 * 100];
-        IntBuffer target = IntBuffer.allocate(100 * MaterialPalette.GPU_INTS_PER_TRIANGLE);
+        FloatBuffer target = FloatBuffer.allocate(100 * 28);
         for (int frame = 0; frame < 200; frame++) {
             current = current.clone();
             current[(frame % 100) * 28] = (frame + 1) / 200.0F;
@@ -115,11 +111,11 @@ public final class DynamicUploadBatchTest {
                 false, (offset, bytes) -> ranges.add(new long[] {offset, bytes}));
             snapshot = upload.snapshot();
             require(snapshot != current, "snapshot must own storage independent from mutable capture");
-            require(Arrays.equals(snapshot, current) && Arrays.equals(target.array(), MaterialPalette.global().packSection(current)),
+            require(Arrays.equals(snapshot, current) && Arrays.equals(target.array(), current),
                 "snapshot/target publication");
             if (frame > 0) {
                 require(snapshot == oldSnapshot, "stable mesh must reuse snapshot allocation");
-                require(upload.bytes() == MaterialPalette.GPU_INTS_PER_TRIANGLE * 4L, "single changed row must not copy whole mesh");
+                require(upload.bytes() == 28L * 4L, "single changed row must not copy whole mesh");
                 require(ranges.size() == 1, "one row flush interval");
             }
             float saved = snapshot[1];
@@ -129,10 +125,10 @@ public final class DynamicUploadBatchTest {
         }
         float[] resized = new float[56];
         var replacement = DynamicMaterialDelta.writeAndRemember(
-            IntBuffer.allocate(2 * MaterialPalette.GPU_INTS_PER_TRIANGLE), 0,
+            FloatBuffer.allocate(2 * 28), 0,
             snapshot, resized, false, (offset, bytes) -> { });
         require(replacement.snapshot() != snapshot && replacement.snapshot() != resized
-            && replacement.bytes() == 2L * MaterialPalette.GPU_INTS_PER_TRIANGLE * 4L,
+            && replacement.bytes() == 2L * 28L * 4L,
             "topology change owns a complete replacement snapshot");
     }
 

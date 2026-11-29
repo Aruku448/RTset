@@ -24,7 +24,7 @@ import java.util.Set;
 public final class RayTracingTerrainLod {
     public static final int SECTION_SIZE = 16;
     public static final int MATERIAL_FLOATS_PER_TRIANGLE = 28;
-    public static final int MAX_HIERARCHY_LEVEL = 2;
+    public static final int MAX_HIERARCHY_LEVEL = 4;
     private static final int LEVEL_ONE_BINS_PER_AXIS = 8;
     private static final int LEVEL_TWO_BINS_PER_AXIS = 8;
     private static final int SECTION_VOXELS_PER_AXIS = 4;
@@ -361,34 +361,39 @@ public final class RayTracingTerrainLod {
             Objects.requireNonNull(view, "view");
             Objects.requireNonNull(hysteresis, "hysteresis");
             Set<NodeKey> prior = previous == null ? Set.of() : Set.copyOf(previous);
-            Set<NodeKey> nativeAncestors = Set.of();
+            Set<Long> nativeColumns = Set.of();
             if (nativeLeaves != null && !nativeLeaves.isEmpty()) {
-                Set<NodeKey> ancestors = new java.util.HashSet<>();
+                Set<Long> columns = new java.util.HashSet<>();
                 for (NodeKey leaf : nativeLeaves) {
                     if (leaf.level() != 0) continue;
-                    for (NodeKey ancestor = leaf.parent(); ancestor != null; ancestor = ancestor.parent()) {
-                        ancestors.add(ancestor);
-                    }
+                    columns.add(packColumn(leaf.x(), leaf.z()));
                 }
-                nativeAncestors = ancestors;
+                nativeColumns = columns;
             }
-            boolean horizontalChebyshev = nativeLeaves != null && !nativeLeaves.isEmpty();
+            boolean horizontalChebyshev = !nativeColumns.isEmpty();
             LinkedHashSet<NodeKey> selected = new LinkedHashSet<>();
             LinkedHashSet<NodeKey> nativeFallbacks = new LinkedHashSet<>();
             for (NodeKey root : roots) {
-                selectFrom(root, view, hysteresis, prior, nativeAncestors, horizontalChebyshev,
+                selectFrom(root, view, hysteresis, prior, nativeColumns, horizontalChebyshev,
                     selected, nativeFallbacks);
             }
             return new Selection(selected, nativeFallbacks);
         }
 
         private void selectFrom(NodeKey key, View view, Hysteresis hysteresis, Set<NodeKey> previous,
-                                Set<NodeKey> nativeAncestors, boolean horizontalChebyshev,
+                                Set<Long> nativeColumns, boolean horizontalChebyshev,
                                 Set<NodeKey> selected, Set<NodeKey> nativeFallbacks) {
             Node node = nodes.get(key);
             List<NodeKey> children = children(key);
-            boolean descendantsReady = nativeAncestors.contains(key)
-                || children.stream().anyMatch(child -> hasReadyDescendant(child));
+            boolean fullNativeCoverage = hasFullNativeCoverage(key, nativeColumns);
+            boolean descendantsReady;
+            if (nativeColumns.isEmpty()) {
+                descendantsReady = children.stream().anyMatch(child -> hasReadyDescendant(child));
+            } else if (children.isEmpty()) {
+                descendantsReady = fullNativeCoverage;
+            } else {
+                descendantsReady = hasCompleteChildCoverage(key, children, nativeColumns);
+            }
             boolean keepParent = node != null && node.ready()
                 && (!descendantsReady || shouldKeepCoarse(node, view, hysteresis,
                     previous.contains(key), horizontalChebyshev));
@@ -398,16 +403,82 @@ public final class RayTracingTerrainLod {
             }
             if (!children.isEmpty()) {
                 for (NodeKey child : children) {
-                    selectFrom(child, view, hysteresis, previous, nativeAncestors, horizontalChebyshev,
+                    selectFrom(child, view, hysteresis, previous, nativeColumns, horizontalChebyshev,
                         selected, nativeFallbacks);
                 }
                 return;
             }
-            if (node != null && node.ready() && !nativeAncestors.contains(key)) {
+            if (node != null && node.ready() && !fullNativeCoverage) {
                 selected.add(key);
             } else if (key.level() == 0) {
                 nativeFallbacks.add(key);
             }
+        }
+
+        private static long packColumn(int cx, int cz) {
+            return ((long) cx << 32) | (cz & 0xffffffffL);
+        }
+
+        private static boolean hasFullNativeCoverage(NodeKey key, Set<Long> nativeColumns) {
+            if (nativeColumns.isEmpty()) return false;
+            int span = key.sectionsPerAxis();
+            int baseX = key.x() * span;
+            int baseZ = key.z() * span;
+            for (int dx = 0; dx < span; dx++) {
+                for (int dz = 0; dz < span; dz++) {
+                    if (!nativeColumns.contains(packColumn(baseX + dx, baseZ + dz))) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private boolean hasCompleteChildCoverage(NodeKey key, List<NodeKey> children,
+                                                 Set<Long> nativeColumns) {
+            if (hasFullNativeCoverage(key, nativeColumns)) {
+                return true;
+            }
+            if (key.level() <= 0) {
+                return false;
+            }
+            int childLevel = key.level() - 1;
+            int childSpan = 1 << childLevel;
+            int baseChildX = key.x() * 2;
+            int baseChildZ = key.z() * 2;
+            for (int dx = 0; dx < 2; dx++) {
+                int cx = baseChildX + dx;
+                for (int dz = 0; dz < 2; dz++) {
+                    int cz = baseChildZ + dz;
+                    boolean quadrantCovered = false;
+                    for (NodeKey child : children) {
+                        int shift = childLevel - child.level();
+                        int mappedX = shift > 0 ? Math.floorDiv(child.x(), 1 << shift) : child.x();
+                        int mappedZ = shift > 0 ? Math.floorDiv(child.z(), 1 << shift) : child.z();
+                        if (mappedX == cx && mappedZ == cz && hasReadyDescendant(child)) {
+                            quadrantCovered = true;
+                            break;
+                        }
+                    }
+                    if (!quadrantCovered) {
+                        boolean nativeCoversQuadrant = true;
+                        int baseChunkX = cx * childSpan;
+                        int baseChunkZ = cz * childSpan;
+                        for (int bx = 0; bx < childSpan && nativeCoversQuadrant; bx++) {
+                            for (int bz = 0; bz < childSpan; bz++) {
+                                if (!nativeColumns.contains(packColumn(baseChunkX + bx, baseChunkZ + bz))) {
+                                    nativeCoversQuadrant = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!nativeCoversQuadrant) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
         }
 
         private boolean hasReadyDescendant(NodeKey key) {

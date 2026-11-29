@@ -4,13 +4,16 @@ Minecraft 26.2 / NeoForge 26.2 的 Vulkan 光追实验 Mod。
 
 ## 功能
 
-- F8 切换 RT，F9 打开设置。管线为场景捕获 → Vulkan RT → NRD 降噪（或原始 RT）→ 体积云 → FSR 3.1.5 / FSR 4 / DLSS 超分 → 后处理 → 原生手部与 UI；DLSS 光线重建直接重建原始 RT 并替代 NRD。
-- 地形：增量 Section 捕获与 terrain LOD；`native/scene`（Rust + Rayon）并行读取 `.mca`、维护 `.lod` 区域缓存并做 Binary Greedy Meshing，单人与多人分别有各自的 LOD 来源与磁盘缓存。动态实体、方块实体及部分粒子走动态实例路径，未捕获对象回退原生栅格。
+- F8 切换 RT，F9 打开设置。管线为场景捕获 → Vulkan RT → NRD 降噪（或原始 RT）→ 3D 体积雾 → 体积云 → FSR 3.1.5 / FSR 4 / DLSS 超分 → 后处理 → 原生手部与 UI；DLSS 光线重建直接重建原始 RT 并替代 NRD。
+- 地形：增量 Section 捕获与 terrain LOD；`native/scene`（Rust + Rayon）并行读取 `.mca`、维护 `.lod` 区域缓存并做 Binary Greedy Meshing，单人与多人分别有各自的 LOD 来源与磁盘缓存。LOD 方块使用纹理均色、生物群系染色和顶/侧面分离的校准外观。动态实体、方块实体及部分粒子走动态实例路径，未捕获对象回退原生栅格。
 - ReSTIR 直接光照与条件后缀重放 / final gather，默认关闭。
 - PBR companion map、流体捕获、太阳与天空、体积光；模型级发光让灯罩、底座随灯芯一致自发光。
 - Prime 26.3 物理天空、方向透射、四波长有限段空气透视与独立 Sun/Moon SkyView。
-- 可开关的半分辨率积云（`cloud*` 配置）。
-- 材质与实例数据按脏区间差分上传。
+- 可开关的半分辨率积云（`cloud*` 配置），由 Rust `WeatherSolver` 的天气状态驱动。
+- 光追手电筒：双锥聚光、软阴影、间接弹射与体积光锥；持有末影之眼触发或常亮（`flashlight*` 配置）。
+- 材质上传：静态地形走 `uvec4` 去重调色板与 `DEVICE_LOCAL` Slab（32 B/tri 精模、16 B/tri 粗 LOD），动态实例直接差分写入（112 B/tri）。
+- 帧生成：FSR3 计算光流 + 运动矢量插值（2× 帧率），HUD/UI 分离避免拖影。
+- 3D 近中景体积雾（Froxel 160×90×64 指数切片）做时域散射积分，接收局部光源。
 - DLSS / DLSS RR：Windows NVIDIA RTX；原生 FSR 4.1.1 INT8：Linux，桥接源码在 `native/fsr4`。不满足条件的设备使用 FSR 3。
 
 配置默认值见 `RayTracingClientConfig`，界面映射见 `RayTracingSettingsScreen`。

@@ -53,8 +53,9 @@ public final class LightingLogicRepairTest {
         require(!instances.contains("cached.uploadedVertices = mesh.vertices();")
             && !instances.contains("cached.uploadedVertices = java.util.Arrays.copyOf(mesh.vertices()"),
             "publication must retain constructor-owned snapshot");
-        require(instances.contains("uploadedVertices = java.util.Arrays.copyOf(vertices, vertices.length);"),
-            "UPDATE must replace the snapshot rather than mutate topology storage");
+        require(instances.contains("this.uploadedVertices = this.topologyVertices;")
+                && instances.contains("dynamicBlasCache.replace("),
+            "Replacement must publish a fresh immutable BLAS snapshot rather than mutate topology storage");
 
         String shader = RayTracingShaders.RAYGEN_SHADER;
         int volume = shader.indexOf("vec3 samplePhysicalVolumeEmitter(");

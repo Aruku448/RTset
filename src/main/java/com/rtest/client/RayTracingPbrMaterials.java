@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.resources.Identifier;
@@ -37,12 +38,12 @@ final class RayTracingPbrMaterials implements RayTracingPbrSampler, AutoCloseabl
     private static final Sample DEFAULT = new Sample(0.04F, 0.0F, 0.88F, 0.0F, 0.0F, 1.0F,
         false, false, 0.0F, false, 0.0F, 1.0F, 0);
     private final ResourceManager resourceManager;
-    private final Map<Identifier, Optional<PbrMap>> cache = new HashMap<>();
+    private final ConcurrentHashMap<Identifier, Optional<PbrMap>> cache = new ConcurrentHashMap<>();
     private final Map<Identifier, Integer> slotByIdentifier = new HashMap<>();
     private final List<PbrMap> maps = new ArrayList<>();
     private int nextPixelWord = PIXEL_DATA_START_WORD;
     private int[] packedSnapshot;
-    private boolean closed;
+    private volatile boolean closed;
     private boolean reportedCapacityFallback;
 
     RayTracingPbrMaterials(ResourceManager resourceManager) {
@@ -50,40 +51,49 @@ final class RayTracingPbrMaterials implements RayTracingPbrSampler, AutoCloseabl
     }
 
     @Override
-    public synchronized Sample sample(TextureAtlasSprite sprite, long packedUv0, long packedUv1, long packedUv2) {
+    public Sample sample(TextureAtlasSprite sprite, long packedUv0, long packedUv1, long packedUv2) {
+        return sample(
+            sprite,
+            UVPair.unpackU(packedUv0), UVPair.unpackV(packedUv0),
+            UVPair.unpackU(packedUv1), UVPair.unpackV(packedUv1),
+            UVPair.unpackU(packedUv2), UVPair.unpackV(packedUv2));
+    }
+
+    public Sample sample(TextureAtlasSprite sprite,
+                         float u0, float v0, float u1, float v1, float u2, float v2) {
         if (this.closed || sprite == null) {
             return DEFAULT;
         }
         Identifier identifier = sprite.contents().name();
-        PbrMap map = cache.computeIfAbsent(
-            identifier,
-            id -> Optional.ofNullable(load(id, sprite))
-        ).orElse(null);
+        Optional<PbrMap> cached = cache.get(identifier);
+        if (cached == null) {
+            cached = getOrLoadMap(identifier, sprite);
+        }
+        PbrMap map = cached.orElse(null);
         if (map == null) {
             return DEFAULT;
         }
-        float u = (localCoordinate(UVPair.unpackU(packedUv0), sprite.getU0(), sprite.getU1())
-            + localCoordinate(UVPair.unpackU(packedUv1), sprite.getU0(), sprite.getU1())
-            + localCoordinate(UVPair.unpackU(packedUv2), sprite.getU0(), sprite.getU1())) / 3.0F;
-        float v = (localCoordinate(UVPair.unpackV(packedUv0), sprite.getV0(), sprite.getV1())
-            + localCoordinate(UVPair.unpackV(packedUv1), sprite.getV0(), sprite.getV1())
-            + localCoordinate(UVPair.unpackV(packedUv2), sprite.getV0(), sprite.getV1())) / 3.0F;
-        Sample centroid = map.sample(u, v);
+        float minU = sprite.getU0(), maxU = sprite.getU1();
+        float minV = sprite.getV0(), maxV = sprite.getV1();
+        float lu0 = localCoordinate(u0, minU, maxU), lv0 = localCoordinate(v0, minV, maxV);
+        float lu1 = localCoordinate(u1, minU, maxU), lv1 = localCoordinate(v1, minV, maxV);
+        float lu2 = localCoordinate(u2, minU, maxU), lv2 = localCoordinate(v2, minV, maxV);
+        Sample centroid = map.sample((lu0 + lu1 + lu2) / 3.0F, (lv0 + lv1 + lv2) / 3.0F);
         // The light tree consumes one constant emission per triangle, so a centroid texel that
         // falls outside a small emissive region would silently remove the emitter and leave the
         // block glowing without lighting its surroundings. Keep the strongest authored emission
         // over the triangle corners as well.
-        Sample corner = sampleCorner(map, sprite, packedUv0);
+        Sample corner = map.sample(lu0, lv0);
         if (corner.hasEmission()
             && (!centroid.hasEmission() || corner.emission() > centroid.emission())) {
             centroid = withEmission(centroid, corner.emission());
         }
-        corner = sampleCorner(map, sprite, packedUv1);
+        corner = map.sample(lu1, lv1);
         if (corner.hasEmission()
             && (!centroid.hasEmission() || corner.emission() > centroid.emission())) {
             centroid = withEmission(centroid, corner.emission());
         }
-        corner = sampleCorner(map, sprite, packedUv2);
+        corner = map.sample(lu2, lv2);
         if (corner.hasEmission()
             && (!centroid.hasEmission() || corner.emission() > centroid.emission())) {
             centroid = withEmission(centroid, corner.emission());
@@ -91,10 +101,11 @@ final class RayTracingPbrMaterials implements RayTracingPbrSampler, AutoCloseabl
         return centroid;
     }
 
-    private Sample sampleCorner(PbrMap map, TextureAtlasSprite sprite, long packedUv) {
-        return map.sample(
-            localCoordinate(UVPair.unpackU(packedUv), sprite.getU0(), sprite.getU1()),
-            localCoordinate(UVPair.unpackV(packedUv), sprite.getV0(), sprite.getV1()));
+    private synchronized Optional<PbrMap> getOrLoadMap(Identifier identifier, TextureAtlasSprite sprite) {
+        if (this.closed) {
+            return Optional.empty();
+        }
+        return cache.computeIfAbsent(identifier, id -> Optional.ofNullable(load(id, sprite)));
     }
 
     private static Sample withEmission(Sample sample, float emission) {

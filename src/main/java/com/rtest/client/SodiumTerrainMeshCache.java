@@ -4,8 +4,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
@@ -20,7 +22,7 @@ public final class SodiumTerrainMeshCache {
     private static final int SHARD_MASK = SHARD_COUNT - 1;
     private static final int MAX_ENTRIES = 8192;
     private static final int MAX_GENERATIONS = 8192;
-    private static final long MAX_BYTES = 128L * 1024 * 1024;
+    private static final long MAX_BYTES = 512L * 1024 * 1024;
     private static final int MAX_ENTRIES_PER_SHARD = Math.max(1, MAX_ENTRIES / SHARD_COUNT);
     private static final int MAX_GENERATIONS_PER_SHARD = Math.max(1, MAX_GENERATIONS / SHARD_COUNT);
     private static final long MAX_BYTES_PER_SHARD = Math.max(1024L * 1024L, MAX_BYTES / SHARD_COUNT);
@@ -82,10 +84,46 @@ public final class SodiumTerrainMeshCache {
         }
     }
 
-    public record Mesh(List<Quad> quads) {
+    static final class PrimitiveQuads {
+        final int count;
+        final float[] positions; // 12 floats per quad
+        final float[] uvs;       // 8 floats per quad
+        final int[] colors;      // 4 ints per quad
+        final byte[] faces;      // Direction.ordinal() or -1
+        final byte[] flags;      // bit 0: translucent, bit 1: modelHasAuthoredEmission, bits 2..5: emission(0..15)
+        final BlockState[] states;
+        final TextureAtlasSprite[] sprites;
+
+        PrimitiveQuads(int count, float[] positions, float[] uvs, int[] colors,
+                       byte[] faces, byte[] flags, BlockState[] states, TextureAtlasSprite[] sprites) {
+            this.count = count;
+            this.positions = java.util.Arrays.copyOf(positions, count * 12);
+            this.uvs = java.util.Arrays.copyOf(uvs, count * 8);
+            this.colors = java.util.Arrays.copyOf(colors, count * 4);
+            this.faces = java.util.Arrays.copyOf(faces, count);
+            this.flags = java.util.Arrays.copyOf(flags, count);
+            this.states = java.util.Arrays.copyOf(states, count);
+            this.sprites = java.util.Arrays.copyOf(sprites, count);
+        }
+
+        int triangleColor(int quadIndex, int a, int b, int c) {
+            int base = quadIndex * 4;
+            return averageColor(colors[base + a], colors[base + b], colors[base + c]);
+        }
+
+        long byteSize() {
+            return 256L + 112L * count;
+        }
+    }
+
+    public record Mesh(List<Quad> quads, PrimitiveQuads primitives) {
+        public Mesh(List<Quad> quads) {
+            this(quads, null);
+        }
         public Mesh { quads = List.copyOf(quads); }
-        // Conservative bound includes the copied positions, material info and quad objects.
-        long byteSize() { return 256L + 512L * quads.size(); }
+        long byteSize() {
+            return primitives != null ? primitives.byteSize() : (256L + 280L * quads.size());
+        }
     }
 
     public record Pending(Token token, Mesh mesh) { }
@@ -116,6 +154,14 @@ public final class SodiumTerrainMeshCache {
     public static final class Build implements AutoCloseable {
         private final Token token;
         private final List<Quad> quads = new ArrayList<>();
+        private int primCount;
+        private float[] primPositions = new float[0];
+        private float[] primUvs = new float[0];
+        private int[] primColors = new int[0];
+        private byte[] primFaces = new byte[0];
+        private byte[] primFlags = new byte[0];
+        private BlockState[] primStates = new BlockState[0];
+        private TextureAtlasSprite[] primSprites = new TextureAtlasSprite[0];
         private boolean failed;
         private boolean modelHasAuthoredEmission;
         private boolean modelEmissionKnown;
@@ -143,11 +189,55 @@ public final class SodiumTerrainMeshCache {
 
         public void append(Quad quad) {
             if (failed) return;
-            if (quads.size() >= MAX_SECTION_QUADS) {
+            if (quads.size() + primCount >= MAX_SECTION_QUADS) {
                 fail(Failure.QUAD_LIMIT);
                 return;
             }
             quads.add(quad);
+        }
+
+        public void appendPrimitive(
+            BlockState state, TextureAtlasSprite sprite, Direction lightFace,
+            boolean translucent, boolean authoredEmission, int emission,
+            float x0, float y0, float z0, float u0, float v0, int c0,
+            float x1, float y1, float z1, float u1, float v1, int c1,
+            float x2, float y2, float z2, float u2, float v2, int c2,
+            float x3, float y3, float z3, float u3, float v3, int c3
+        ) {
+            if (failed) return;
+            if (quads.size() + primCount >= MAX_SECTION_QUADS) {
+                fail(Failure.QUAD_LIMIT);
+                return;
+            }
+            int idx = primCount;
+            if (idx >= primStates.length) {
+                int nextCap = primStates.length == 0 ? 64 : Math.min(MAX_SECTION_QUADS, primStates.length * 2);
+                primPositions = java.util.Arrays.copyOf(primPositions, nextCap * 12);
+                primUvs = java.util.Arrays.copyOf(primUvs, nextCap * 8);
+                primColors = java.util.Arrays.copyOf(primColors, nextCap * 4);
+                primFaces = java.util.Arrays.copyOf(primFaces, nextCap);
+                primFlags = java.util.Arrays.copyOf(primFlags, nextCap);
+                primStates = java.util.Arrays.copyOf(primStates, nextCap);
+                primSprites = java.util.Arrays.copyOf(primSprites, nextCap);
+            }
+            int p = idx * 12;
+            primPositions[p] = x0; primPositions[p + 1] = y0; primPositions[p + 2] = z0;
+            primPositions[p + 3] = x1; primPositions[p + 4] = y1; primPositions[p + 5] = z1;
+            primPositions[p + 6] = x2; primPositions[p + 7] = y2; primPositions[p + 8] = z2;
+            primPositions[p + 9] = x3; primPositions[p + 10] = y3; primPositions[p + 11] = z3;
+            int u = idx * 8;
+            primUvs[u] = u0; primUvs[u + 1] = v0;
+            primUvs[u + 2] = u1; primUvs[u + 3] = v1;
+            primUvs[u + 4] = u2; primUvs[u + 5] = v2;
+            primUvs[u + 6] = u3; primUvs[u + 7] = v3;
+            int c = idx * 4;
+            primColors[c] = c0; primColors[c + 1] = c1; primColors[c + 2] = c2; primColors[c + 3] = c3;
+            primFaces[idx] = lightFace != null ? (byte)lightFace.ordinal() : (byte)-1;
+            int packedEmission = Math.clamp(emission, 0, 15);
+            primFlags[idx] = (byte)((translucent ? 1 : 0) | (authoredEmission ? 2 : 0) | (packedEmission << 2));
+            primStates[idx] = state;
+            primSprites[idx] = sprite;
+            primCount = idx + 1;
         }
 
         public void beginFluid() { fluidDepth++; }
@@ -163,22 +253,29 @@ public final class SodiumTerrainMeshCache {
             if (!failed) FAILURES[reason.ordinal()].increment();
             failed = true;
             quads.clear();
+            primCount = 0;
         }
 
         /** Validate all submitted vertices, while retaining only the complete block component. */
         public Pending finish(long uploadedVertices) {
             if (failed) return null;
+            int totalQuads = quads.size() + primCount;
             if (fluidDepth != 0 || uploadedVertices != submittedVertices
-                || 4L * quads.size() + fluidVertices != submittedVertices) {
+                || 4L * totalQuads + fluidVertices != submittedVertices) {
                 fail(Failure.TOPOLOGY);
                 return null;
             }
-            return new Pending(token, new Mesh(quads));
+            PrimitiveQuads primitives = primCount > 0
+                ? new PrimitiveQuads(primCount, primPositions, primUvs, primColors,
+                    primFaces, primFlags, primStates, primSprites)
+                : null;
+            return new Pending(token, new Mesh(quads, primitives));
         }
 
         @Override public void close() {
             if (ACTIVE.get() == this) ACTIVE.remove();
             quads.clear();
+            primCount = 0;
         }
     }
 
@@ -214,6 +311,17 @@ public final class SodiumTerrainMeshCache {
         }
         if (mesh == null) misses.increment(); else hits.increment();
         return mesh;
+    }
+
+    static boolean hasGeometry(BlockPos origin) {
+        long key = SectionPos.asLong(origin);
+        Shard shard = shardFor(key);
+        Mesh mesh;
+        synchronized (shard) {
+            mesh = shard.meshes.get(key);
+        }
+        return mesh != null && (!mesh.quads().isEmpty()
+            || (mesh.primitives() != null && mesh.primitives().count > 0));
     }
 
     static String diagnostics() {

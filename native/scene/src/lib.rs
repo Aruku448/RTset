@@ -3,6 +3,7 @@
 pub mod lod;
 pub mod mca;
 pub mod region;
+pub mod weather;
 
 use lod::{build_section_voxel_lod, LodMesh, VoxelPaletteEntry};
 use rayon::prelude::*;
@@ -382,4 +383,42 @@ pub unsafe extern "C" fn rtest_scene_free_mca_nodes(nodes_ptr: *mut RtestMcaNode
     for mut item in slice.into_vec() {
         rtest_scene_free_mesh(&mut item.mesh);
     }
+}
+
+#[no_mangle]
+pub extern "C" fn rtest_weather_create() -> *mut weather::WeatherSolver {
+    Box::into_raw(Box::new(weather::WeatherSolver::default()))
+}
+
+/// # Safety
+/// `solver` must be a pointer returned by `rtest_weather_create` or null.
+#[no_mangle]
+pub unsafe extern "C" fn rtest_weather_destroy(solver: *mut weather::WeatherSolver) {
+    if !solver.is_null() {
+        drop(Box::from_raw(solver));
+    }
+}
+
+/// # Safety
+/// `solver` must be a valid pointer returned by `rtest_weather_create`.
+#[no_mangle]
+pub unsafe extern "C" fn rtest_weather_reset(solver: *mut weather::WeatherSolver) {
+    if !solver.is_null() {
+        (*solver).reset();
+    }
+}
+
+/// # Safety
+/// `solver`, `input`, and `output` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rtest_weather_step(
+    solver: *mut weather::WeatherSolver,
+    input: *const weather::RtestWeatherInput,
+    output: *mut weather::RtestWeatherOutput,
+) -> i32 {
+    if solver.is_null() || input.is_null() || output.is_null() {
+        return -1;
+    }
+    *output = (*solver).step(&*input);
+    0
 }

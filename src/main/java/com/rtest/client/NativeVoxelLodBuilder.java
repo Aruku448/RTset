@@ -112,17 +112,13 @@ public final class NativeVoxelLodBuilder {
                     Short id = stateToId.get(state);
                     if (id == null) {
                         samplePos.set(originX + x, originY + y, originZ + z);
-                        int mapRgb = state.getMapColor(level, samplePos).col;
-                        boolean translucent = !state.canOcclude() || !state.getFluidState().isEmpty();
-                        if (mapRgb == 0 && !state.isSolidRender() && state.getFluidState().isEmpty()) {
+                        LodBlockAppearance.Packed packed = LodBlockAppearance.resolveLive(level, samplePos, state);
+                        if (packed.isEmpty()) {
                             stateToId.put(state, (short)0);
                             continue;
                         }
-                        int alpha = translucent ? 0xA0 : 0xFF;
-                        int rgba = (alpha << 24) | (mapRgb & 0xFFFFFF);
-                        int flags = (state.canOcclude() ? 1 : 0)
-                            | (state.getLightEmission() > 0 ? 2 : 0)
-                            | (translucent ? 4 : 0);
+                        int rgba = packed.rgba();
+                        int flags = packed.flags();
                         int nextIndex = rgbaList.size();
                         if (nextIndex >= 65535) {
                             continue;

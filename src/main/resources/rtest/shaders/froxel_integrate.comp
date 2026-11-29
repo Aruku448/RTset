@@ -1,0 +1,47 @@
+#version 460
+// Front-to-back Beer-Lambert integration pass over the 160x90x64 froxel volume.
+// Produces a 3D scatter/transmittance LUT sampled trilinearly during scene composition.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image3D froxelIntegrated;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image3D froxelInject;
+
+layout(push_constant) uniform IntegrateParams {
+    vec4 rangeParams; // x = nearZ, y = farZ, z = unused, w = unused
+} pc;
+
+float sliceToDepth(float sliceNorm, float nearZ, float farZ) {
+    return nearZ * pow(farZ / nearZ, sliceNorm);
+}
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 dim = imageSize(froxelIntegrated);
+    if (any(greaterThanEqual(xy, dim.xy))) {
+        return;
+    }
+
+    float nearZ = max(pc.rangeParams.x, 0.1);
+    float farZ = max(pc.rangeParams.y, 16.0);
+    vec3 accumLight = vec3(0.0);
+    float accumTrans = 1.0;
+    float prevDepth = nearZ;
+
+    for (int z = 0; z < dim.z; z++) {
+        float nextDepth = sliceToDepth(float(z + 1) / float(dim.z), nearZ, farZ);
+        float ds = max(nextDepth - prevDepth, 1.0e-3);
+        prevDepth = nextDepth;
+
+        vec4 cell = imageLoad(froxelInject, ivec3(xy, z));
+        vec3 scatter = max(cell.rgb, vec3(0.0));
+        float sigmaT = max(cell.a, 0.0);
+
+        float sliceTrans = exp(-sigmaT * ds);
+        float integ = sigmaT > 1.0e-5 ? ((1.0 - sliceTrans) / sigmaT) : ds;
+        accumLight += accumTrans * scatter * integ;
+        accumTrans *= sliceTrans;
+
+        imageStore(froxelIntegrated, ivec3(xy, z), vec4(accumLight, clamp(accumTrans, 0.0, 1.0)));
+    }
+}

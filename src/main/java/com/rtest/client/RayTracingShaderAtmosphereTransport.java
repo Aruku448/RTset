@@ -62,7 +62,7 @@ final class RayTracingShaderAtmosphereTransport {
                     : vec3(0.0, 1.0, 0.0);
                 float rain = clamp(camera.environmentState.y, 0.0, 1.0);
                 float thunder = clamp(camera.environmentState.z, 0.0, 1.0);
-                float weatherVisibility = clamp(1.0 - rain * 0.55 - thunder * 0.25, 0.25, 1.0);
+                float weatherVisibility = weatherDirectAttenuation(rain, thunder);
                 // The phase angle is between the incoming solar ray (sun -> sample) and
                 // the outgoing camera ray (sample -> camera). `sunDirection` points from
                 // the sample toward the sun, while `direction` points from the camera into
@@ -404,8 +404,17 @@ final class RayTracingShaderAtmosphereTransport {
                 // ground-radiance tail is deliberately absent: real MC surfaces already provide
                 // their own lit color through the ray-traced primary hit.
                 transmittance = physicalAtmRec2020Transmittance(spectralTransmittance);
-                inscatter *= weatherVisibility;
+                // Direct solar shafts attenuate under heavy rain/overcast, while low-altitude
+                // humid rain mist increases finite-segment extinction and diffuse overcast haze.
                 skyShadowCorrection *= weatherVisibility;
+                if (!skySegment) {
+                    float segRain = clamp(camera.environmentState.y, 0.0, 1.0);
+                    float segThunder = clamp(camera.environmentState.z, 0.0, 1.0);
+                    float segDaylight = clamp(1.0 - camera.environmentState.w, 0.0, 1.0);
+                    inscatter *= mix(1.0, weatherVisibility, 0.55);
+                    applyWeatherMistSegment(origin, ray, segmentBlocks,
+                        segRain, segThunder, segDaylight, transmittance, inscatter);
+                }
             }
             #endif
             """;

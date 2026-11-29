@@ -36,3 +36,6 @@ native/scene/target/
 
 # Upstream release archives
 FSR-*-linux-main.zip
+
+# HMCL launcher state (accounts, logs)
+.hmcl/

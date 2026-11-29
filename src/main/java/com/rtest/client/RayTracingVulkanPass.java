@@ -30,12 +30,18 @@ import java.util.Set;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.MissingTextureAtlasSprite;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3d;
 import org.joml.Vector3f;
@@ -57,6 +63,7 @@ import org.lwjgl.vulkan.KHRRayTracingPipeline;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkAccelerationStructureBuildGeometryInfoKHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
@@ -140,6 +147,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
         private int restirHistoryReadyMask;
         private NativeBuffer materialBuffer;
         private NativeBuffer materialPaletteBuffer;
+        private final List<NativeBuffer> retiredPaletteBuffers = new ArrayList<>();
+        private NativeBuffer sectionMaterialAddressesBuffer;
+        private final SectionMaterialCache sectionMaterialCache;
         private int uploadedPaletteEntries;
         private NativeBuffer lightDataBuffer;
         private boolean pendingGpuLightTreeBuild;
@@ -179,6 +189,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
         private final NativeBuffer shaderBindingTable;
         private RayTracingAtmosphere atmosphere;
         private final NativeBuffer atmosphereCameraBuffer;
+        private final com.rtest.client.atmosphere.WeatherSolver weatherSolver =
+            com.rtest.client.atmosphere.WeatherSolver.create();
+        private com.rtest.client.atmosphere.WeatherState currentWeatherState =
+            com.rtest.client.atmosphere.WeatherState.clearDefaults();
+        private long lastWeatherStepNanos;
         private final boolean atmosphereRequested;
         private int atmosphereDensitySteps;
         private int requestedAtmosphereDensitySteps;
@@ -190,6 +205,22 @@ import com.rtest.client.fsr.RtestFsrSettings;
         private long pendingMoonAtmosphereToken;
         private float currentMoonDirectionY = 1.0F;
         private boolean currentMoonSkyActive;
+        // Handheld Eye-of-Ender flashlight state (smooth fade + handheld aim inertia).
+        private float flashlightIntensity;
+        private float flashlightDirX;
+        private float flashlightDirY;
+        private float flashlightDirZ = 1.0F;
+        private boolean flashlightDirInitialized;
+        private long flashlightLastNanos;
+        private float flashlightWorldX;
+        private float flashlightWorldY;
+        private float flashlightWorldZ;
+        private float flashlightPackedCones;
+        private float flashlightRange = 64.0F;
+        private float flashlightColorR = 1.00F;
+        private float flashlightColorG = 0.955F;
+        private float flashlightColorB = 0.885F;
+        private float flashlightVolumetricIntensity;
         // Set per frame from the same gate the raygen uses (physical LUT + volume enabled), so the
         // post-NRD aerial composite never reads an L image the raygen left unwritten.
         private boolean aerialPerspectiveEnabled;
@@ -313,6 +344,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
             NativeBuffer cameraBuffer,
             NativeBuffer materialBuffer,
             NativeBuffer materialPaletteBuffer,
+            NativeBuffer sectionMaterialAddressesBuffer,
+            SectionMaterialCache sectionMaterialCache,
             int uploadedPaletteEntries,
             NativeBuffer lightDataBuffer,
             NativeBuffer pbrBuffer,
@@ -414,6 +447,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
             this.cameraBuffer = cameraBuffer;
             this.materialBuffer = materialBuffer;
             this.materialPaletteBuffer = materialPaletteBuffer;
+            this.sectionMaterialAddressesBuffer = sectionMaterialAddressesBuffer;
+            this.sectionMaterialCache = sectionMaterialCache;
             this.uploadedPaletteEntries = uploadedPaletteEntries;
             this.lightDataBuffer = lightDataBuffer;
             this.pbrBuffer = pbrBuffer;
@@ -569,6 +604,327 @@ import com.rtest.client.fsr.RtestFsrSettings;
             }
         }
 
+        private static final class SlabPage implements AutoCloseable {
+            static final long DEFAULT_PAGE_BYTES = 4L * 1024L * 1024L;
+            final NativeBuffer buffer;
+            final long baseAddress;
+            private final List<long[]> freeSpans = new ArrayList<>();
+
+            SlabPage(VulkanDevice device, long sizeBytes) {
+                int usage = VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                    | VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                    | VK10.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                this.buffer = NativeBuffer.create(device, sizeBytes, usage, false);
+                this.baseAddress = this.buffer.deviceAddress();
+                this.freeSpans.add(new long[]{0L, this.buffer.size});
+            }
+
+            long allocate(long alignedSize) {
+                for (int i = 0; i < this.freeSpans.size(); i++) {
+                    long[] span = this.freeSpans.get(i);
+                    if (span[1] >= alignedSize) {
+                        long offset = span[0];
+                        if (span[1] == alignedSize) {
+                            this.freeSpans.remove(i);
+                        } else {
+                            span[0] += alignedSize;
+                            span[1] -= alignedSize;
+                        }
+                        return offset;
+                    }
+                }
+                return -1L;
+            }
+
+            void free(long offset, long alignedSize) {
+                int idx = 0;
+                while (idx < this.freeSpans.size() && this.freeSpans.get(idx)[0] < offset) {
+                    idx++;
+                }
+                this.freeSpans.add(idx, new long[]{offset, alignedSize});
+                if (idx > 0) {
+                    long[] prev = this.freeSpans.get(idx - 1);
+                    if (prev[0] + prev[1] == offset) {
+                        prev[1] += alignedSize;
+                        this.freeSpans.remove(idx);
+                        idx--;
+                    }
+                }
+                if (idx + 1 < this.freeSpans.size()) {
+                    long[] curr = this.freeSpans.get(idx);
+                    long[] next = this.freeSpans.get(idx + 1);
+                    if (curr[0] + curr[1] == next[0]) {
+                        curr[1] += next[1];
+                        this.freeSpans.remove(idx + 1);
+                    }
+                }
+            }
+
+            boolean isEmpty() {
+                return this.freeSpans.size() == 1
+                    && this.freeSpans.get(0)[0] == 0L
+                    && this.freeSpans.get(0)[1] == this.buffer.size;
+            }
+
+            @Override
+            public void close() {
+                this.buffer.close();
+            }
+        }
+
+        private static final class CachedSectionMaterial {
+            final SectionKey key;
+            final int materialFingerprint;
+            final int triangleCount;
+            final SlabPage page;
+            final long offset;
+            final long allocatedBytes;
+            final long deviceAddress;
+            final boolean coarseCompact;
+            int[] pendingData;
+            boolean freed;
+
+            CachedSectionMaterial(
+                SectionKey key,
+                int materialFingerprint,
+                int triangleCount,
+                boolean coarseCompact,
+                SlabPage page,
+                long offset,
+                long allocatedBytes,
+                long deviceAddress,
+                int[] pendingData
+            ) {
+                this.key = key;
+                this.materialFingerprint = materialFingerprint;
+                this.triangleCount = triangleCount;
+                this.coarseCompact = coarseCompact;
+                this.page = page;
+                this.offset = offset;
+                this.allocatedBytes = allocatedBytes;
+                this.deviceAddress = deviceAddress;
+                this.pendingData = pendingData;
+            }
+
+            void releaseSpan() {
+                if (!this.freed) {
+                    this.freed = true;
+                    this.pendingData = null;
+                    this.page.free(this.offset, this.allocatedBytes);
+                }
+            }
+        }
+
+        static final class SectionMaterialCache implements AutoCloseable {
+            private final List<SlabPage> pages = new ArrayList<>();
+            private final Map<SectionKey, CachedSectionMaterial> entries = new HashMap<>();
+            private final List<CachedSectionMaterial> retired = new ArrayList<>();
+            private final List<CachedSectionMaterial> pendingUploads = new ArrayList<>();
+            private NativeBuffer stagingBuffer;
+            private final List<NativeBuffer> retiredStaging = new ArrayList<>();
+
+            private static long align16(long size) {
+                return (Math.max(16L, size) + 15L) & ~15L;
+            }
+
+            CachedSectionMaterial acquire(VulkanDevice device, SceneGeometry.SectionGeometry section) {
+                SectionKey key = new SectionKey(section.originX, section.originY, section.originZ,
+                    section.terrainNodeKey().level());
+                CachedSectionMaterial current = entries.get(key);
+                if (current != null && current.materialFingerprint == section.materialFingerprint
+                    && current.triangleCount == section.triangleCount()
+                    && current.coarseCompact == section.coarseCompact) {
+                    return current;
+                }
+                int[] compact = section.compactMaterialData();
+                long byteLength = Math.max(16L, (long)compact.length * Integer.BYTES);
+                long alignedBytes = align16(byteLength);
+                SlabPage targetPage = null;
+                long offset = -1L;
+                for (SlabPage page : this.pages) {
+                    offset = page.allocate(alignedBytes);
+                    if (offset >= 0L) {
+                        targetPage = page;
+                        break;
+                    }
+                }
+                if (targetPage == null) {
+                    long pageSize = Math.max(SlabPage.DEFAULT_PAGE_BYTES, alignedBytes);
+                    SlabPage created = new SlabPage(device, pageSize);
+                    this.pages.add(created);
+                    offset = created.allocate(alignedBytes);
+                    if (offset < 0L) {
+                        throw new IllegalStateException("Failed to suballocate section material slab span");
+                    }
+                    targetPage = created;
+                }
+                long baseAddr = Math.addExact(targetPage.baseAddress, offset);
+                long taggedAddr = section.coarseCompact ? (baseAddr | 1L) : baseAddr;
+                return new CachedSectionMaterial(key, section.materialFingerprint,
+                    section.triangleCount(), section.coarseCompact, targetPage, offset, alignedBytes, taggedAddr, compact);
+            }
+
+            void commit(List<CachedSectionMaterial> candidates) {
+                for (CachedSectionMaterial candidate : candidates) {
+                    CachedSectionMaterial previous = entries.put(candidate.key, candidate);
+                    if (previous != null && previous != candidate) {
+                        previous.pendingData = null;
+                        retired.add(previous);
+                    }
+                    if (candidate.pendingData != null && candidate.pendingData.length > 0) {
+                        this.pendingUploads.add(candidate);
+                    } else {
+                        candidate.pendingData = null;
+                    }
+                }
+            }
+
+            void abort(List<CachedSectionMaterial> candidates) {
+                for (CachedSectionMaterial candidate : candidates) {
+                    if (entries.get(candidate.key) != candidate) {
+                        candidate.releaseSpan();
+                    }
+                }
+                pruneEmptyPages();
+            }
+
+            void trim(Set<SectionKey> active) {
+                if (entries.size() <= 4096) {
+                    return;
+                }
+                var iterator = entries.entrySet().iterator();
+                while (iterator.hasNext()) {
+                    var entry = iterator.next();
+                    if (!active.contains(entry.getKey())) {
+                        entry.getValue().pendingData = null;
+                        retired.add(entry.getValue());
+                        iterator.remove();
+                    }
+                }
+            }
+
+            boolean flushUploads(VulkanDevice device, VkCommandBuffer commandBuffer, MemoryStack stack) {
+                if (this.pendingUploads.isEmpty()) {
+                    return false;
+                }
+                long totalBytes = 0L;
+                List<CachedSectionMaterial> activeUploads = new ArrayList<>(this.pendingUploads.size());
+                for (CachedSectionMaterial entry : this.pendingUploads) {
+                    if (!entry.freed && entry.pendingData != null && entry.pendingData.length > 0) {
+                        totalBytes += (long)entry.pendingData.length * Integer.BYTES;
+                        activeUploads.add(entry);
+                    }
+                }
+                this.pendingUploads.clear();
+                if (activeUploads.isEmpty() || totalBytes <= 0L) {
+                    return false;
+                }
+                if (this.stagingBuffer == null || this.stagingBuffer.size < totalBytes) {
+                    if (this.stagingBuffer != null) {
+                        this.retiredStaging.add(this.stagingBuffer);
+                    }
+                    long allocBytes = MaterialPalette.allocationBytes(
+                        Math.max(256L * 1024L, totalBytes),
+                        this.stagingBuffer != null ? this.stagingBuffer.size : 0L);
+                    this.stagingBuffer = NativeBuffer.create(
+                        device, allocBytes, VK10.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+                }
+                Map<SlabPage, List<long[]>> copiesByPage = new java.util.IdentityHashMap<>();
+                try (NativeBuffer.Mapped mapped = this.stagingBuffer.map()) {
+                    mapped.flushOnlyWrittenRanges();
+                    var dstInts = mapped.buffer().duplicate().order(ByteOrder.nativeOrder()).asIntBuffer();
+                    long srcByteOffset = 0L;
+                    for (CachedSectionMaterial entry : activeUploads) {
+                        int[] data = entry.pendingData;
+                        dstInts.put(data);
+                        long byteLen = (long)data.length * Integer.BYTES;
+                        copiesByPage.computeIfAbsent(entry.page, ignored -> new ArrayList<>())
+                            .add(new long[]{srcByteOffset, entry.offset, byteLen});
+                        srcByteOffset += byteLen;
+                        entry.pendingData = null;
+                    }
+                    mapped.flushOnlyRange(0L, totalBytes);
+                }
+                for (Map.Entry<SlabPage, List<long[]>> pageCopies : copiesByPage.entrySet()) {
+                    List<long[]> regions = pageCopies.getValue();
+                    VkBufferCopy.Buffer vkRegions = VkBufferCopy.calloc(regions.size(), stack);
+                    for (int i = 0; i < regions.size(); i++) {
+                        long[] r = regions.get(i);
+                        vkRegions.get(i).srcOffset(r[0]).dstOffset(r[1]).size(r[2]);
+                    }
+                    VK10.vkCmdCopyBuffer(commandBuffer, this.stagingBuffer.buffer,
+                        pageCopies.getKey().buffer.buffer, vkRegions);
+                }
+                return true;
+            }
+
+            void retireCompleted() {
+                for (CachedSectionMaterial entry : retired) {
+                    entry.releaseSpan();
+                }
+                retired.clear();
+                for (NativeBuffer staleStaging : retiredStaging) {
+                    staleStaging.close();
+                }
+                retiredStaging.clear();
+                pruneEmptyPages();
+            }
+
+            private void pruneEmptyPages() {
+                if (this.pages.size() <= 1) return;
+                for (int i = this.pages.size() - 1; i >= 0 && this.pages.size() > 1; i--) {
+                    SlabPage page = this.pages.get(i);
+                    if (page.isEmpty()) {
+                        this.pages.remove(i);
+                        page.close();
+                    }
+                }
+            }
+
+            long totalAllocatedBytes() {
+                long total = 0L;
+                for (SlabPage page : this.pages) {
+                    total += page.buffer.size;
+                }
+                return total;
+            }
+
+            @Override
+            public void close() {
+                Throwable failure = null;
+                this.entries.clear();
+                this.retired.clear();
+                this.pendingUploads.clear();
+                if (this.stagingBuffer != null) {
+                    try {
+                        this.stagingBuffer.close();
+                    } catch (Throwable cleanupFailure) {
+                        failure = cleanupFailure;
+                    }
+                    this.stagingBuffer = null;
+                }
+                for (NativeBuffer stale : this.retiredStaging) {
+                    try {
+                        stale.close();
+                    } catch (Throwable cleanupFailure) {
+                        if (failure == null) failure = cleanupFailure;
+                        else failure.addSuppressed(cleanupFailure);
+                    }
+                }
+                this.retiredStaging.clear();
+                for (SlabPage page : this.pages) {
+                    try {
+                        page.close();
+                    } catch (Throwable cleanupFailure) {
+                        if (failure == null) failure = cleanupFailure;
+                        else failure.addSuppressed(cleanupFailure);
+                    }
+                }
+                this.pages.clear();
+                rethrow(failure);
+            }
+        }
+
         private record SectionKey(int x, int y, int z, int lodLevel) {
         }
 
@@ -674,6 +1030,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
             NativeBuffer restirParamsBuffer = null;
             NativeBuffer materialBuffer = null;
             NativeBuffer materialPaletteBuffer = null;
+            NativeBuffer sectionMaterialAddressesBuffer = null;
+            SectionMaterialCache sectionMaterialCache = new SectionMaterialCache();
+            List<CachedSectionMaterial> initialSectionMaterials = new ArrayList<>();
             NativeBuffer lightDataBuffer = null;
             GpuLightTreeBuilder lightTreeBuilder = null;
             NativeBuffer pbrBuffer = null;
@@ -718,6 +1077,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     CachedBlas cached = blasCache.acquire(device, section);
                     sectionBlas.add(cached);
                     activeKeys.add(cached.key);
+                    initialSectionMaterials.add(sectionMaterialCache.acquire(device, section));
                 }
                 validateUniqueBlasKeys(sectionBlas);
                 int initialInstanceCount = sectionBlas.size() + dynamicSlotCapacity;
@@ -779,19 +1139,27 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                     false
                 );
-                cameraBuffer = NativeBuffer.create(device, 304, VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+                cameraBuffer = NativeBuffer.create(device, 352, VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
                 restirPreviousBuffer = NativeBuffer.create(device, 16, VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
                 restirCurrentBuffer = NativeBuffer.create(device, 16, VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
                 restirParamsBuffer = NativeBuffer.create(device, RestirLayout.PARAMETER_BYTES,
                     VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
-                long materialFloatCount = materialFloatCount(geometry, dynamicSlotCapacity);
+                long materialFloatCount = RayTracingMaterialBuffer.dynamicOnlyMaterialFloatCount(dynamicSlotCapacity);
                 materialBuffer = NativeBuffer.create(
                     device,
                     RayTracingMaterialBuffer.allocationBytes(materialFloatCount * Float.BYTES, 0),
                     VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                     true
                 );
-                writeMaterialBuffer(materialBuffer, geometry, dynamicSlotCapacity);
+                RayTracingMaterialBuffer.writeDynamicOnlyBuffer(materialBuffer, dynamicSlotCapacity);
+                long addrBufBytes = Math.max(64L, (long)initialSectionMaterials.size() * Long.BYTES);
+                sectionMaterialAddressesBuffer = NativeBuffer.create(
+                    device,
+                    RayTracingMaterialBuffer.allocationBytes(addrBufBytes, 0),
+                    VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    true
+                );
+                writeSectionMaterialAddresses(sectionMaterialAddressesBuffer, initialSectionMaterials);
                 int initialPaletteEntries = MaterialPalette.global().entryCount();
                 long initialPaletteBytes = MaterialPalette.allocationBytes(
                     Math.max(64L * 1024L, (long)initialPaletteEntries * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES),
@@ -806,7 +1174,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     try (NativeBuffer.Mapped paletteMapped = materialPaletteBuffer.map()) {
                         paletteMapped.flushOnlyWrittenRanges();
                         var paletteDst = paletteMapped.buffer().duplicate()
-                            .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+                            .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
                         MaterialPalette.global().copyRange(0, initialPaletteEntries, paletteDst);
                         paletteMapped.flushOnlyRange(0L,
                             (long)initialPaletteEntries * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES);
@@ -1005,7 +1373,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     atmosphere = createOptionalAtmosphere(device, atmosphereDensitySteps());
                     if (atmosphere != null) {
                         atmosphereCameraBuffer = NativeBuffer.create(
-                            device, 32, VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+                            device, 64, VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
                     }
                 }
                 boolean physicalAtmosphere = atmosphere != null;
@@ -1066,7 +1434,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(5, stack);
                     poolSizes.get(0).type(KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
                         .descriptorCount(2);
-                    poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(12);
+                    poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(13);
                     poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(physicalAtmosphere ? 3 : 2);
                     poolSizes.get(3).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                         .descriptorCount((physicalAtmosphere ? 6 : 5) + PLAYER_SKIN_DESCRIPTOR_COUNT);
@@ -1096,7 +1464,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     VkDescriptorBufferInfo.Buffer resultInfo = VkDescriptorBufferInfo.calloc(1, stack)
                         .buffer(outputBuffer.buffer).offset(0).range(outputSize);
                     VkDescriptorBufferInfo.Buffer cameraInfo = VkDescriptorBufferInfo.calloc(1, stack)
-                        .buffer(cameraBuffer.buffer).offset(0).range(304);
+                        .buffer(cameraBuffer.buffer).offset(0).range(352);
                     VkDescriptorBufferInfo.Buffer materialInfo = VkDescriptorBufferInfo.calloc(1, stack)
                         .buffer(materialBuffer.buffer).offset(0).range(materialFloatCount * Float.BYTES);
                     VkDescriptorBufferInfo.Buffer pbrInfo = VkDescriptorBufferInfo.calloc(1, stack)
@@ -1151,7 +1519,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         .buffer(primaryCacheBuffer.buffer).offset(0).range(primaryCacheBuffer.size);
                     VkDescriptorBufferInfo.Buffer materialPaletteInfo = VkDescriptorBufferInfo.calloc(1, stack)
                         .buffer(materialPaletteBuffer.buffer).offset(0).range(materialPaletteBuffer.size);
-                    VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(physicalAtmosphere ? 47 : 35, stack);
+                    VkDescriptorBufferInfo.Buffer sectionMatAddrInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                        .buffer(sectionMaterialAddressesBuffer.buffer).offset(0).range(sectionMaterialAddressesBuffer.size);
+                    VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(physicalAtmosphere ? 48 : 36, stack);
                     VkDescriptorBufferInfo.Buffer restirInfos = VkDescriptorBufferInfo.calloc(3, stack);
                     restirInfos.get(0).buffer(restirPreviousBuffer.buffer).offset(0).range(restirPreviousBuffer.size);
                     restirInfos.get(1).buffer(restirCurrentBuffer.buffer).offset(0).range(restirCurrentBuffer.size);
@@ -1168,6 +1538,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     writes.get(physicalAtmosphere ? 46 : 34).sType$Default()
                         .dstSet(descriptorSet).dstBinding(46).descriptorCount(1)
                         .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(materialPaletteInfo);
+                    writes.get(physicalAtmosphere ? 47 : 35).sType$Default()
+                        .dstSet(descriptorSet).dstBinding(47).descriptorCount(1)
+                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(sectionMatAddrInfo);
                     writes.get(physicalAtmosphere ? 39 : 28).sType$Default().pNext(skyCdfAccelerationInfo)
                         .dstSet(descriptorSet).dstBinding(39).descriptorCount(1)
                         .descriptorType(KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
@@ -1231,7 +1604,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         VkDescriptorImageInfo.Buffer transmittanceInfo = VkDescriptorImageInfo.calloc(1, stack)
                             .imageView(atmosphere.cameraTransmittanceView()).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
                         VkDescriptorBufferInfo.Buffer atmosphereInfo = VkDescriptorBufferInfo.calloc(1, stack)
-                            .buffer(atmosphereCameraBuffer.buffer).offset(0).range(32);
+                            .buffer(atmosphereCameraBuffer.buffer).offset(0).range(64);
                         writes.get(27).sType$Default().dstSet(descriptorSet).dstBinding(27).descriptorCount(1)
                             .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo(skyInfo);
                         writes.get(28).sType$Default().dstSet(descriptorSet).dstBinding(28).descriptorCount(1)
@@ -1392,6 +1765,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         cameraBuffer,
                         materialBuffer,
                         materialPaletteBuffer,
+                        sectionMaterialAddressesBuffer,
+                        sectionMaterialCache,
                         initialPaletteEntries,
                         lightDataBuffer,
                         pbrBuffer,
@@ -1446,6 +1821,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     resources.pendingGpuLightTreeBuild = initialPendingGpuLightTree;
                     blasCache.commit(sectionBlas);
                     blasCache.trim(activeKeys);
+                    sectionMaterialCache.commit(initialSectionMaterials);
+                    sectionMaterialCache.trim(activeKeys);
                     encoder = null;
                     return resources;
                 }
@@ -1485,6 +1862,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 closeDuringFailure(terrainBlasAddressBuffer, throwable);
                 closeDuringFailure(terrainNodeMetadataBuffer, throwable);
                 closeDuringFailure(lightDataBuffer, throwable);
+                closeDuringFailure(sectionMaterialAddressesBuffer, throwable);
                 closeDuringFailure(materialPaletteBuffer, throwable);
                 closeDuringFailure(materialBuffer, throwable);
                 closeDuringFailure(atmosphereCameraBuffer, throwable);
@@ -1504,6 +1882,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 } catch (Throwable cleanupFailure) {
                     throwable.addSuppressed(cleanupFailure);
                 }
+                closeDuringFailure(sectionMaterialCache, throwable);
                 throw throwable;
             }
         }
@@ -1803,9 +2182,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
             int previousSectionCount = this.sectionBlas.size();
             boolean fullTemporalReset = this.geometry.revision() != nextGeometry.revision();
             List<CachedBlas> nextBlas = new ArrayList<>();
+            List<CachedSectionMaterial> nextSectionMaterials = new ArrayList<>(nextGeometry.sections.size());
             Set<SectionKey> activeKeys = new HashSet<>();
             NativeBuffer nextInstance = null;
             NativeBuffer nextMaterial = null;
+            NativeBuffer nextSectionMaterialAddresses = null;
             NativeBuffer nextLightData = null;
             NativeBuffer nextPbr = null;
             NativeBuffer nextTerrainNodeMetadata = this.terrainNodeMetadataBuffer;
@@ -1816,6 +2197,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             boolean reuseInstance = false;
             boolean reuseScratch = false;
             boolean reuseMaterial = false;
+            boolean reuseSectionMaterialAddresses = false;
             boolean reuseLightData = false;
             boolean reuseLightAllocation = false;
             boolean nextPendingGpuLightTreeBuild = false;
@@ -1917,38 +2299,29 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         false);
                 sceneBuffersNanos = System.nanoTime() - phaseStart;
                 phaseStart = System.nanoTime();
-                long nextMaterialFloatCount = materialFloatCount(nextGeometry, dynamicSlotCapacity);
+                for (SceneGeometry.SectionGeometry section : nextGeometry.sections) {
+                    nextSectionMaterials.add(this.sectionMaterialCache.acquire(this.device, section));
+                }
+                long nextMaterialFloatCount = RayTracingMaterialBuffer.dynamicOnlyMaterialFloatCount(dynamicSlotCapacity);
                 reuseMaterial = nextMaterialFloatCount * Float.BYTES <= this.materialBuffer.size;
                 nextMaterial = reuseMaterial
                     ? this.materialBuffer
                     : NativeBuffer.create(this.device,
                         RayTracingMaterialBuffer.allocationBytes(nextMaterialFloatCount * Float.BYTES, this.materialBuffer.size),
                         VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-                // SectionGeometry instances are preserved by replaceSections() for clean
-                // sections. When their per-index material spans are unchanged, those identities
-                // are enough to update only replaced sections; the dynamic ranges remain at the
-                // same absolute offsets and must not be cleared out from under the next frame.
-                boolean dynamicMaterialBaseStable = sameDynamicMaterialBase(this.geometry, nextGeometry);
-                incrementalMaterialWrite = canUseIncrementalMaterialWrite(
-                    this.geometry, nextGeometry, reuseMaterial, this.materialBuffer, nextMaterial);
-                if (incrementalMaterialWrite) {
-                    materialWriteMayHaveChanged = hasChangedMaterialSections(this.geometry, nextGeometry);
-                    if (materialWriteMayHaveChanged) {
-                        writeChangedSectionMaterials(nextMaterial, this.geometry, nextGeometry, false);
-                    }
-                    dynamicMaterialRangesReset = !dynamicMaterialBaseStable;
-                    if (dynamicMaterialRangesReset) {
-                        clearDynamicMaterialSlots(nextMaterial, nextGeometry, dynamicSlotCapacity);
-                    }
-                } else {
-                    // A full static rewrite is still safe without clearing dynamic rows when
-                    // the old allocation and dynamic base are preserved. New allocations or a
-                    // shifted base need the original zero initialization.
-                    dynamicMaterialRangesReset = !reuseMaterial || !dynamicMaterialBaseStable;
-                    materialWriteMayHaveChanged = reuseMaterial;
-                    writeMaterialBuffer(nextMaterial, nextGeometry, dynamicSlotCapacity,
-                        dynamicMaterialRangesReset);
+                incrementalMaterialWrite = reuseMaterial;
+                dynamicMaterialRangesReset = !reuseMaterial;
+                if (!reuseMaterial) {
+                    RayTracingMaterialBuffer.writeDynamicOnlyBuffer(nextMaterial, dynamicSlotCapacity);
                 }
+                long requiredAddrBytes = Math.max(64L, (long)nextSectionMaterials.size() * Long.BYTES);
+                reuseSectionMaterialAddresses = requiredAddrBytes <= this.sectionMaterialAddressesBuffer.size;
+                nextSectionMaterialAddresses = reuseSectionMaterialAddresses
+                    ? this.sectionMaterialAddressesBuffer
+                    : NativeBuffer.create(this.device,
+                        RayTracingMaterialBuffer.allocationBytes(requiredAddrBytes, this.sectionMaterialAddressesBuffer.size),
+                        VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+                writeSectionMaterialAddresses(nextSectionMaterialAddresses, nextSectionMaterials);
                 ensureMaterialPaletteUploaded();
                 materialNanos = System.nanoTime() - phaseStart;
                 phaseStart = System.nanoTime();
@@ -2018,10 +2391,12 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 phaseStart = System.nanoTime();
                 long pbrRange = nextPbr.size;
                 rollback.before(() -> updateSceneDescriptors(this.topLevel, this.materialBuffer,
+                    this.sectionMaterialAddressesBuffer,
                     this.lightDataBuffer, this.pbrBuffer,
-                    materialFloatCount(this.geometry, this.dynamicSlotCapacity) * Float.BYTES,
+                    RayTracingMaterialBuffer.dynamicOnlyMaterialFloatCount(this.dynamicSlotCapacity) * Float.BYTES,
                     this.pbrBuffer.size, this.pbrMaterials == null));
-                updateSceneDescriptors(nextTopLevel, nextMaterial, nextLightData, nextPbr,
+                updateSceneDescriptors(nextTopLevel, nextMaterial, nextSectionMaterialAddresses,
+                    nextLightData, nextPbr,
                     nextMaterialFloatCount * Float.BYTES, pbrRange,
                     this.pbrMaterials == null);
                 if (nextTerrainTraversalMetadata != null) {
@@ -2062,6 +2437,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 if (nextTopLevel != null && !reuseTopLevel) RtResourceRollback.attempt(throwable, nextTopLevel::close);
                 if (nextPbr != null && !reusePbr) RtResourceRollback.attempt(throwable, nextPbr::close);
                 if (nextLightData != null && !reuseLightAllocation) RtResourceRollback.attempt(throwable, nextLightData::close);
+                if (nextSectionMaterialAddresses != null && !reuseSectionMaterialAddresses) RtResourceRollback.attempt(throwable, nextSectionMaterialAddresses::close);
                 if (nextMaterial != null && !reuseMaterial) RtResourceRollback.attempt(throwable, nextMaterial::close);
                 if (nextScratch != null && !reuseScratch) RtResourceRollback.attempt(throwable, nextScratch::close);
                 if (nextInstance != null && !reuseInstance) RtResourceRollback.attempt(throwable, nextInstance::close);
@@ -2069,6 +2445,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     if (nextTerrainBlasAddresses != null) RtResourceRollback.attempt(throwable, nextTerrainBlasAddresses::close);
                     if (nextTerrainNodeMetadata != null) RtResourceRollback.attempt(throwable, nextTerrainNodeMetadata::close);
                 }
+                RtResourceRollback.attempt(throwable, () -> this.sectionMaterialCache.abort(nextSectionMaterials));
                 RtResourceRollback.attempt(throwable, () -> blasCache.abort(nextBlas));
                 throw throwable;
             }
@@ -2078,10 +2455,13 @@ import com.rtest.client.fsr.RtestFsrSettings;
             // succeeded. This keeps the old TLAS inputs valid on any failure path.
             blasCache.commit(nextBlas);
             blasCache.trim(activeKeys);
+            this.sectionMaterialCache.commit(nextSectionMaterials);
+            this.sectionMaterialCache.trim(activeKeys);
             AccelerationStructure oldTopLevel = this.topLevel;
             NativeBuffer oldInstance = this.instanceBuffer;
             NativeBuffer oldScratch = this.scratchBuffer;
             NativeBuffer oldMaterial = this.materialBuffer;
+            NativeBuffer oldSectionMaterialAddresses = this.sectionMaterialAddressesBuffer;
             NativeBuffer oldLightData = this.lightDataBuffer;
             NativeBuffer oldPbr = this.pbrBuffer;
             NativeBuffer oldTerrainNodeMetadata = this.terrainNodeMetadataBuffer;
@@ -2091,6 +2471,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             this.instanceBuffer = nextInstance;
             this.scratchBuffer = nextScratch;
             this.materialBuffer = nextMaterial;
+            this.sectionMaterialAddressesBuffer = nextSectionMaterialAddresses;
             this.lightDataBuffer = nextLightData;
             this.pendingGpuLightTreeBuild = nextPendingGpuLightTreeBuild;
             this.pbrBuffer = nextPbr;
@@ -2146,6 +2527,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
             if (!reuseMaterial) {
                 oldMaterial.close();
             }
+            if (!reuseSectionMaterialAddresses) {
+                oldSectionMaterialAddresses.close();
+            }
             if (!reuseLightAllocation) {
                 oldLightData.close();
             }
@@ -2167,7 +2551,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 formatGpuMs(blasAcquireNanos / 1_000_000.0), formatGpuMs(sceneBuffersNanos / 1_000_000.0),
                 formatGpuMs(materialNanos / 1_000_000.0), formatGpuMs(lightUploadNanos / 1_000_000.0),
                 formatGpuMs(descriptorsNanos / 1_000_000.0), formatGpuMs((System.nanoTime() - phaseStart - descriptorsNanos) / 1_000_000.0),
-                this.materialBuffer.size, materialFloatCount(nextGeometry, dynamicSlotCapacity) * Float.BYTES,
+                this.sectionMaterialCache.totalAllocatedBytes() + this.materialBuffer.size,
+                this.sectionMaterialCache.totalAllocatedBytes(),
                 reuseLightAllocation, this.lightDataBuffer.size);
         }
 
@@ -2296,7 +2681,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     try (NativeBuffer.Mapped mapped = nextPalette.map()) {
                         mapped.flushOnlyWrittenRanges();
                         var dst = mapped.buffer().duplicate()
-                            .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+                            .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
                         palette.copyRange(0, targetCount, dst);
                         mapped.flushOnlyRange(0L,
                             (long)targetCount * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES);
@@ -2314,13 +2699,13 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     RtResourceRollback.attempt(failure, nextPalette::close);
                     throw failure;
                 }
-                this.materialPaletteBuffer.close();
+                this.retiredPaletteBuffers.add(this.materialPaletteBuffer);
                 this.materialPaletteBuffer = nextPalette;
             } else {
                 try (NativeBuffer.Mapped mapped = this.materialPaletteBuffer.map()) {
                     mapped.flushOnlyWrittenRanges();
                     var dst = mapped.buffer().duplicate()
-                        .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+                        .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
                     palette.copyRange(this.uploadedPaletteEntries, targetCount, dst);
                     long byteOffset = (long)this.uploadedPaletteEntries * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES;
                     long byteLength = (long)(targetCount - this.uploadedPaletteEntries)
@@ -2498,9 +2883,25 @@ import com.rtest.client.fsr.RtestFsrSettings;
             }
         }
 
+        private static void writeSectionMaterialAddresses(
+            NativeBuffer buffer,
+            List<CachedSectionMaterial> materials
+        ) {
+            try (NativeBuffer.Mapped mapped = buffer.map()) {
+                long byteLength = Math.max(8L, (long)materials.size() * Long.BYTES);
+                mapped.flushOnlyWrittenRanges();
+                mapped.flushOnlyRange(0L, Math.min(byteLength, buffer.size));
+                var dst = mapped.buffer().duplicate().order(java.nio.ByteOrder.nativeOrder()).asLongBuffer();
+                for (CachedSectionMaterial entry : materials) {
+                    dst.put(entry.deviceAddress);
+                }
+            }
+        }
+
         private void updateSceneDescriptors(
             AccelerationStructure nextTopLevel,
             NativeBuffer nextMaterial,
+            NativeBuffer nextSectionMaterialAddresses,
             NativeBuffer nextLightData,
             NativeBuffer nextPbr,
             long materialRange,
@@ -2513,12 +2914,14 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         .sType$Default().pAccelerationStructures(stack.longs(nextTopLevel.handle));
                 VkDescriptorBufferInfo.Buffer materialInfo = VkDescriptorBufferInfo.calloc(1, stack)
                     .buffer(nextMaterial.buffer).offset(0).range(materialRange);
+                VkDescriptorBufferInfo.Buffer sectionMatAddrInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                    .buffer(nextSectionMaterialAddresses.buffer).offset(0).range(nextSectionMaterialAddresses.size);
                 VkDescriptorBufferInfo.Buffer lightDataInfo = VkDescriptorBufferInfo.calloc(1, stack)
                     .buffer(nextLightData.buffer).offset(0).range(nextLightData.size);
                 VkDescriptorBufferInfo.Buffer pbrInfo = updatePbrDescriptor
                     ? VkDescriptorBufferInfo.calloc(1, stack).buffer(nextPbr.buffer).offset(0).range(pbrRange)
                     : null;
-                VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(updatePbrDescriptor ? 4 : 3, stack);
+                VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(updatePbrDescriptor ? 5 : 4, stack);
                 writes.get(0).sType$Default().pNext(accelerationInfo).dstSet(this.descriptorSet)
                     .dstBinding(0).descriptorCount(1)
                     .descriptorType(KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
@@ -2526,8 +2929,10 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(materialInfo);
                 writes.get(2).sType$Default().dstSet(this.descriptorSet).dstBinding(26).descriptorCount(1)
                     .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(lightDataInfo);
+                writes.get(3).sType$Default().dstSet(this.descriptorSet).dstBinding(47).descriptorCount(1)
+                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(sectionMatAddrInfo);
                 if (updatePbrDescriptor) {
-                    writes.get(3).sType$Default().dstSet(this.descriptorSet).dstBinding(5).descriptorCount(1)
+                    writes.get(4).sType$Default().dstSet(this.descriptorSet).dstBinding(5).descriptorCount(1)
                         .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(pbrInfo);
                 }
                 VK10.vkUpdateDescriptorSets(this.vkDevice, writes, null);
@@ -2675,7 +3080,6 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 float sunAngle = synchronizedSunAngle;
                 float rain = environment.rain();
                 float thunder = environment.thunder();
-                this.fsr.setWeather(rain, thunder);
                 float sunAzimuth = (float)Math.toRadians(
                     RayTracingClientConfig.INSTANCE.sunAzimuthOffset.get().floatValue());
                 float sunHeight = (float)Math.cos(sunAngle);
@@ -2685,6 +3089,31 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     daylight = 0.0F;
                 }
                 float night = 1.0F - daylight;
+                long nowNanos = System.nanoTime();
+                float weatherDt = this.lastWeatherStepNanos == 0L ? 0.016F
+                    : Math.clamp((nowNanos - this.lastWeatherStepNanos) * 1.0e-9F, 0.0F, 0.25F);
+                this.lastWeatherStepNanos = nowNanos;
+                float lightningTrigger = 0.0F;
+                if (thunder > 0.01F) {
+                    for (var entity : level.entitiesForRendering()) {
+                        if (entity instanceof net.minecraft.world.entity.LightningBolt) {
+                            lightningTrigger = 1.0F;
+                            break;
+                        }
+                    }
+                }
+                var biome = level.getBiome(cameraBlock).value();
+                float biomeTemp = biome.getBaseTemperature();
+                float biomeHumidity = biome.hasPrecipitation() ? 0.65F : 0.15F;
+                var cfg = RayTracingClientConfig.INSTANCE;
+                this.currentWeatherState = this.weatherSolver.step(
+                    rain, thunder, sunHeight, daylight, biomeHumidity, biomeTemp,
+                    OfflineRenderController.active() ? 0.0F : weatherDt, lightningTrigger,
+                    cfg.cloudCoverage.get().floatValue(),
+                    cfg.cloudDensity.get().floatValue(),
+                    cfg.cloudBaseY.get().floatValue(),
+                    cfg.cloudThickness.get().floatValue());
+                this.fsr.setWeather(rain, thunder, this.currentWeatherState);
                 float moonAngle = (float)Math.toRadians(level.environmentAttributes().getValue(
                     EnvironmentAttributes.MOON_ANGLE, cameraBlock) + configuredSunOffset);
                 float moonHorizontal = (float)Math.sin(moonAngle);
@@ -2699,6 +3128,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 float moonPhaseToken = this.currentMoonSkyActive
                     ? moonPhase + 1.0F + this.lastMoonIntensity * 0.25F : 0.0F;
                 this.currentMoonDirectionY = moonDirectionY;
+                this.fsr.setMoon(moonDirectionX, moonDirectionY, moonDirectionZ,
+                    this.currentMoonSkyActive ? this.lastMoonIntensity : 0.0F);
                 float timeOfDay = clockTicks / 24000.0F;
                 buffer.putFloat(0, (float)(position.x - geometry.originX));
                 buffer.putFloat(4, (float)(position.y - geometry.originY));
@@ -2715,7 +3146,12 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     // scale physical path throughput.
                     .putFloat(72, RayTracingClientConfig.INSTANCE.debugView.get())
                     .putFloat(76, RayTracingClientConfig.INSTANCE.giBounces.get());
-                float maxTraceDistance = (float)((geometry.renderDistanceChunks + 1) * 16.0 * Math.sqrt(2.0));
+                int traceRadiusChunks = geometry.renderDistanceChunks;
+                if (Boolean.TRUE.equals(RayTracingClientConfig.INSTANCE.terrainLodEnabled.get())) {
+                    traceRadiusChunks = Math.max(traceRadiusChunks,
+                        RayTracingClientConfig.INSTANCE.terrainLodFarRadiusChunks.get());
+                }
+                float maxTraceDistance = (float)((traceRadiusChunks + 2) * 16.0 * Math.sqrt(2.0));
                 // Minecraft's SkyRenderer rotates the sun quad to the world-space direction
                 // (-sin(angle), cos(angle), 0) before the optional azimuth turn. Keep this sign
                 // identical for direct-light sampling, shadow rays, the RT sun disk and NRD's
@@ -2780,6 +3216,19 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     // Legacy PNG sampling flag; atmosphere LUT is independent.
                     .putFloat(296, this.skyboxTextureEnabled ? 1.0F : 0.0F)
                     .putFloat(300, pbrParallaxFlags | (cameraInWater ? 4 : 0));
+                updateFlashlightState(level, camera, forward, left, up);
+                buffer.putFloat(304, (float) (this.flashlightWorldX - geometry.originX))
+                    .putFloat(308, (float) (this.flashlightWorldY - geometry.originY))
+                    .putFloat(312, (float) (this.flashlightWorldZ - geometry.originZ))
+                    .putFloat(316, this.flashlightIntensity);
+                buffer.putFloat(320, this.flashlightDirX)
+                    .putFloat(324, this.flashlightDirY)
+                    .putFloat(328, this.flashlightDirZ)
+                    .putFloat(332, this.flashlightPackedCones);
+                buffer.putFloat(336, this.flashlightColorR)
+                    .putFloat(340, this.flashlightColorG)
+                    .putFloat(344, this.flashlightColorB)
+                    .putFloat(348, this.flashlightRange);
             }
             if (this.atmosphere != null) {
                 this.atmosphereEyeRadiusKm = com.rtest.client.atmosphere.AtmosphereCoordinates.eyeRadiusKm(
@@ -2792,6 +3241,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 float cloudKh = cloudShadowActive ? 1.0F : 0.0F;
                 float cloudOriginX = (float) currentCamera.x();
                 float cloudOriginZ = (float) currentCamera.z();
+                com.rtest.client.atmosphere.WeatherState ws = this.currentWeatherState;
                 try (NativeBuffer.Mapped mapped = this.atmosphereCameraBuffer.map()) {
                     mapped.buffer().putFloat(0, this.atmosphereEyeRadiusKm)
                         .putFloat(4, effectiveSkyboxTextureOpacity)
@@ -2800,11 +3250,206 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         .putFloat(16, cloudOriginX)
                         .putFloat(20, cloudOriginZ)
                         .putFloat(24, cloudKh)
-                        .putFloat(28, 2463.0F);
+                        .putFloat(28, ws.cloudMidY())
+                        .putFloat(32, ws.sunDirectAtten())
+                        .putFloat(36, ws.skyDesaturation())
+                        .putFloat(40, ws.overcastLift())
+                        .putFloat(44, ws.lightningFlash())
+                        .putFloat(48, ws.rainMistDensity())
+                        .putFloat(52, ws.rainMistHeightFalloff())
+                        .putFloat(56, ws.wetness())
+                        .putFloat(60, ws.overcast());
                 }
             }
             updateTerrainTraversalCamera(currentCamera);
             previousFsrCamera = currentCamera;
+        }
+
+        private void updateFlashlightState(
+            ClientLevel level,
+            Camera camera,
+            Vector3f cameraForward,
+            Vector3f cameraLeft,
+            Vector3f cameraUp
+        ) {
+            long now = System.nanoTime();
+            float dt = this.flashlightLastNanos == 0L
+                ? (1.0F / 60.0F)
+                : Math.clamp((now - this.flashlightLastNanos) * 1.0e-9F, 0.001F, 0.1F);
+            this.flashlightLastNanos = now;
+
+            RayTracingClientConfig cfg = RayTracingClientConfig.INSTANCE;
+            boolean enabled = Boolean.TRUE.equals(cfg.flashlightEnabled.get());
+            boolean alwaysOn = "always".equalsIgnoreCase(cfg.flashlightMode.get());
+            LocalPlayer player = Minecraft.getInstance().player;
+            boolean mainHand = player != null && player.getMainHandItem().is(Items.ENDER_EYE);
+            boolean offHand = player != null && !mainHand && player.getOffhandItem().is(Items.ENDER_EYE);
+            boolean active = enabled && player != null && (alwaysOn || mainHand || offHand);
+
+            float peakIntensity = Math.clamp(cfg.flashlightIntensity.get().floatValue(), 1.0F, 120.0F);
+            float range = Math.clamp(cfg.flashlightRange.get().floatValue(), 8.0F, 160.0F);
+            float innerDeg = Math.clamp(cfg.flashlightInnerAngle.get().floatValue(), 3.0F, 40.0F);
+            float outerDeg = Math.clamp(cfg.flashlightOuterAngle.get().floatValue(), innerDeg + 2.0F, 72.0F);
+            float cosInner = (float) Math.cos(Math.toRadians(innerDeg));
+            float cosOuter = (float) Math.cos(Math.toRadians(outerDeg));
+            this.flashlightPackedCones = Float.intBitsToFloat(
+                (Math.round(Math.clamp(cosInner, 0.0F, 1.0F) * 65535.0F) & 0xFFFF)
+                | ((Math.round(Math.clamp(cosOuter, 0.0F, 1.0F) * 65535.0F) & 0xFFFF) << 16));
+            this.flashlightRange = range;
+            updateFlashlightColorFromKelvin(cfg.flashlightColorTemperature.get().floatValue());
+
+            float targetIntensity = active ? peakIntensity : 0.0F;
+            float fadeAlpha = 1.0F - (float) Math.exp(-dt * 14.0F);
+            this.flashlightIntensity += (targetIntensity - this.flashlightIntensity) * fadeAlpha;
+            float volScale = Math.clamp(cfg.flashlightVolumetricStrength.get().floatValue(), 0.0F, 3.0F);
+            if (!active && this.flashlightIntensity < 0.02F) {
+                this.flashlightIntensity = 0.0F;
+                this.flashlightVolumetricIntensity = 0.0F;
+                this.flashlightDirInitialized = false;
+                return;
+            }
+            this.flashlightVolumetricIntensity = this.flashlightIntensity * volScale;
+            if (player == null) {
+                this.flashlightIntensity = 0.0F;
+                this.flashlightVolumetricIntensity = 0.0F;
+                this.flashlightDirInitialized = false;
+                return;
+            }
+
+            // Determine hand side (+1 right, -1 left) respecting the player's main-arm preference.
+            boolean rightMain = player.getMainArm() == HumanoidArm.RIGHT;
+            float handSide = (mainHand || alwaysOn) ? (rightMain ? 1.0F : -1.0F) : (rightMain ? -1.0F : 1.0F);
+
+            // Anchor from eye + hand offset. In third-person (F5), anchor to the player entity so
+            // the character visibly casts the flashlight beam rather than the detached camera.
+            double eyeX;
+            double eyeY;
+            double eyeZ;
+            float targetDirX;
+            float targetDirY;
+            float targetDirZ;
+            float rightX;
+            float rightY;
+            float rightZ;
+            float upX;
+            float upY;
+            float upZ;
+            if (camera.isDetached()) {
+                float partialTick = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(true);
+                Vec3 playerEye = player.getEyePosition(partialTick);
+                Vec3 playerLook = player.getViewVector(partialTick).normalize();
+                eyeX = playerEye.x;
+                eyeY = playerEye.y;
+                eyeZ = playerEye.z;
+                targetDirX = (float) playerLook.x;
+                targetDirY = (float) playerLook.y;
+                targetDirZ = (float) playerLook.z;
+                Vector3f r = new Vector3f(targetDirX, targetDirY, targetDirZ).cross(0.0F, 1.0F, 0.0F);
+                if (r.lengthSquared() < 1.0e-5F) {
+                    r.set(1.0F, 0.0F, 0.0F);
+                } else {
+                    r.normalize();
+                }
+                Vector3f u = new Vector3f(r).cross(targetDirX, targetDirY, targetDirZ).normalize();
+                rightX = r.x;
+                rightY = r.y;
+                rightZ = r.z;
+                upX = u.x;
+                upY = u.y;
+                upZ = u.z;
+            } else {
+                Vec3 camPos = camera.position();
+                eyeX = camPos.x;
+                eyeY = camPos.y;
+                eyeZ = camPos.z;
+                targetDirX = cameraForward.x();
+                targetDirY = cameraForward.y();
+                targetDirZ = cameraForward.z();
+                rightX = -cameraLeft.x();
+                rightY = -cameraLeft.y();
+                rightZ = -cameraLeft.z();
+                upX = cameraUp.x();
+                upY = cameraUp.y();
+                upZ = cameraUp.z();
+            }
+
+            // Smooth handheld aim inertia so fast turns feel natural and grounded.
+            float inertia = Math.clamp(cfg.flashlightInertia.get().floatValue(), 0.0F, 2.0F);
+            if (!this.flashlightDirInitialized || inertia <= 0.01F) {
+                this.flashlightDirX = targetDirX;
+                this.flashlightDirY = targetDirY;
+                this.flashlightDirZ = targetDirZ;
+                this.flashlightDirInitialized = true;
+            } else {
+                float responsiveness = 18.0F / inertia;
+                float aimAlpha = 1.0F - (float) Math.exp(-dt * responsiveness);
+                float dx = this.flashlightDirX + (targetDirX - this.flashlightDirX) * aimAlpha;
+                float dy = this.flashlightDirY + (targetDirY - this.flashlightDirY) * aimAlpha;
+                float dz = this.flashlightDirZ + (targetDirZ - this.flashlightDirZ) * aimAlpha;
+                float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+                if (len > 1.0e-5F) {
+                    this.flashlightDirX = dx / len;
+                    this.flashlightDirY = dy / len;
+                    this.flashlightDirZ = dz / len;
+                }
+            }
+
+            // Hand-offset position (right/left, slightly down & forward) for grounded parallax shadows.
+            float handScale = Math.clamp(cfg.flashlightHandOffset.get().floatValue(), 0.0F, 2.0F);
+            float sideOffset = 0.28F * handSide * handScale;
+            float downOffset = -0.22F * handScale;
+            float forwardOffset = 0.24F * Math.max(handScale, 0.35F);
+            Vec3 eyeVec = new Vec3(eyeX, eyeY, eyeZ);
+            Vec3 desiredHand = new Vec3(
+                eyeX + rightX * sideOffset + upX * downOffset + targetDirX * forwardOffset,
+                eyeY + rightY * sideOffset + upY * downOffset + targetDirY * forwardOffset,
+                eyeZ + rightZ * sideOffset + upZ * downOffset + targetDirZ * forwardOffset
+            );
+            // Pull back before solid geometry so the emitter never clips inside walls.
+            HitResult clip = level.clip(new ClipContext(
+                eyeVec, desiredHand, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+            if (clip.getType() == HitResult.Type.BLOCK) {
+                Vec3 hit = clip.getLocation();
+                this.flashlightWorldX = (float) (eyeX + (hit.x - eyeX) * 0.72);
+                this.flashlightWorldY = (float) (eyeY + (hit.y - eyeY) * 0.72);
+                this.flashlightWorldZ = (float) (eyeZ + (hit.z - eyeZ) * 0.72);
+            } else {
+                this.flashlightWorldX = (float) desiredHand.x;
+                this.flashlightWorldY = (float) desiredHand.y;
+                this.flashlightWorldZ = (float) desiredHand.z;
+            }
+        }
+
+        private void updateFlashlightColorFromKelvin(float kelvin) {
+            float t = Math.clamp(kelvin, 2000.0F, 12000.0F) / 100.0F;
+            double r;
+            double g;
+            double b;
+            if (t <= 66.0) {
+                r = 255.0;
+                g = 99.4708025861 * Math.log(t) - 161.1195681661;
+                b = t <= 19.0 ? 0.0 : 138.5177312231 * Math.log(t - 10.0) - 305.0447927307;
+            } else {
+                r = 329.698727446 * Math.pow(t - 60.0, -0.1332047592);
+                g = 288.1221695283 * Math.pow(t - 60.0, -0.0755148492);
+                b = 255.0;
+            }
+            float sr = Math.clamp((float) (r / 255.0), 0.0F, 1.0F);
+            float sg = Math.clamp((float) (g / 255.0), 0.0F, 1.0F);
+            float sb = Math.clamp((float) (b / 255.0), 0.0F, 1.0F);
+            // Decode sRGB to linear BT.709, then convert to linear Rec.2020 working space.
+            float lr = sr <= 0.04045F ? sr / 12.92F : (float) Math.pow((sr + 0.055F) / 1.055F, 2.4);
+            float lg = sg <= 0.04045F ? sg / 12.92F : (float) Math.pow((sg + 0.055F) / 1.055F, 2.4);
+            float lb = sb <= 0.04045F ? sb / 12.92F : (float) Math.pow((sb + 0.055F) / 1.055F, 2.4);
+            float r2020 = Math.max(0.6274039F * lr + 0.3292830F * lg + 0.0433131F * lb, 0.0F);
+            float g2020 = Math.max(0.0690973F * lr + 0.9195404F * lg + 0.0113623F * lb, 0.0F);
+            float b2020 = Math.max(0.0163914F * lr + 0.0880133F * lg + 0.8955953F * lb, 0.0F);
+            float peak = Math.max(r2020, Math.max(g2020, b2020));
+            if (peak > 1.0e-5F) {
+                this.flashlightColorR = r2020 / peak;
+                this.flashlightColorG = g2020 / peak;
+                this.flashlightColorB = b2020 / peak;
+            }
         }
 
         private void prepareRestir() {
@@ -2887,7 +3532,12 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 float cameraX = (float)currentCamera.x();
                 float cameraY = (float)currentCamera.y();
                 float cameraZ = (float)currentCamera.z();
-                float renderDistance = (float)((this.geometry.renderDistanceChunks + 1) * 16.0 * Math.sqrt(2.0));
+                int traversalRadiusChunks = this.geometry.renderDistanceChunks;
+                if (Boolean.TRUE.equals(RayTracingClientConfig.INSTANCE.terrainLodEnabled.get())) {
+                    traversalRadiusChunks = Math.max(traversalRadiusChunks,
+                        RayTracingClientConfig.INSTANCE.terrainLodFarRadiusChunks.get());
+                }
+                float renderDistance = (float)((traversalRadiusChunks + 2) * 16.0 * Math.sqrt(2.0));
                 buffer.putFloat(64, cameraX).putFloat(68, cameraY).putFloat(72, cameraZ)
                     .putFloat(76, renderDistance);
                 buffer.putFloat(80, this.outputWidth).putFloat(84, this.outputHeight)
@@ -3037,6 +3687,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 this.pendingMoonAtmosphereToken = 0L;
             }
             if (this.dynamicBlasRetirement.completed()) this.dynamicInstances.retireCompleted();
+            this.sectionMaterialCache.retireCompleted();
+            for (NativeBuffer retiredPalette : this.retiredPaletteBuffers) {
+                retiredPalette.close();
+            }
+            this.retiredPaletteBuffers.clear();
 
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 double[] gpuMilliseconds = readGpuTimestamps(stack);
@@ -3186,6 +3841,22 @@ import com.rtest.client.fsr.RtestFsrSettings;
             this.fsr.setAtmosphereSky(
                 this.atmosphere != null ? this.atmosphere.skyView() : 0L,
                 this.atmosphere != null ? this.atmosphereEyeRadiusKm : 0.0F);
+            this.fsr.setAtmosphereTransmittance(
+                this.atmosphere != null ? this.atmosphere.cameraTransmittanceView() : 0L);
+            boolean froxelActive = Boolean.TRUE.equals(RayTracingClientConfig.INSTANCE.volumetricLightingEnabled.get());
+            float froxelStrength = froxelActive
+                ? Math.clamp(RayTracingClientConfig.INSTANCE.volumetricLightingStrength.get().floatValue(), 0.0F, 2.0F)
+                : 0.0F;
+            float froxelDaylight = Math.clamp((this.currentSunDirectionY + 0.12F) / 0.30F, 0.0F, 1.0F);
+            this.fsr.setFroxelContext(
+                this.lightDataBuffer != null ? this.lightDataBuffer.buffer : 0L,
+                this.lightDataBuffer != null ? this.lightDataBuffer.size : 0L,
+                (float) this.geometry.originX, (float) this.geometry.originY, (float) this.geometry.originZ,
+                froxelDaylight, froxelStrength);
+            this.fsr.setFlashlight(
+                this.flashlightWorldX, this.flashlightWorldY, this.flashlightWorldZ, this.flashlightVolumetricIntensity,
+                this.flashlightDirX, this.flashlightDirY, this.flashlightDirZ, this.flashlightPackedCones,
+                this.flashlightColorR, this.flashlightColorG, this.flashlightColorB, this.flashlightRange);
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 VkCommandBufferHolder holder;
                 // Minecraft owns one frame encoder and keeps its command buffer open across
@@ -3498,6 +4169,13 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 try (MemoryStack stack = MemoryStack.stackPush()) {
                     commandBuffer = encoder.allocateAndBeginTransientCommandBuffer();
                 diagnosticCheckpoint(encoder, commandBuffer, "RT incremental AS begin");
+                if (this.sectionMaterialCache.flushUploads(this.device, commandBuffer, stack)) {
+                    barrier(commandBuffer, stack,
+                        VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
+                        KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
+                            | VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK10.VK_ACCESS_SHADER_READ_BIT);
+                }
                 barrier(commandBuffer, stack,
                     VK10.VK_PIPELINE_STAGE_HOST_BIT, VK10.VK_ACCESS_HOST_WRITE_BIT,
                     KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
@@ -3601,6 +4279,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         // UPDATE may have read the source TLAS's old BLAS references. The build
                         // fence above has retired, so replaced/removed BLAS resources are now safe.
                         this.blasCache.retireCompleted();
+                        this.sectionMaterialCache.retireCompleted();
                         this.dynamicInstances.retireCompleted();
                     }
                 }
@@ -3897,6 +4576,13 @@ import com.rtest.client.fsr.RtestFsrSettings;
             writeGpuTimestamp(commandBuffer, 10, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             this.fsr.prepareForRayTracing(commandBuffer);
             writeGpuTimestamp(commandBuffer, 11, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+            if (this.sectionMaterialCache.flushUploads(this.device, commandBuffer, stack)) {
+                barrier(commandBuffer, stack,
+                    VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
+                    KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
+                        | VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK10.VK_ACCESS_SHADER_READ_BIT);
+            }
             List<DynamicCachedBlas> dynamicBuilds = new ArrayList<>();
             barrier(commandBuffer, stack, VK10.VK_PIPELINE_STAGE_HOST_BIT, VK10.VK_ACCESS_HOST_WRITE_BIT,
                 KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
@@ -4276,11 +4962,18 @@ import com.rtest.client.fsr.RtestFsrSettings;
             failure = closeAndCapture(primaryCacheBuffer, failure);
             failure = closeAndCapture(outputBuffer, failure);
             failure = closeAndCapture(atmosphereCameraBuffer, failure);
+            failure = closeAndCapture(weatherSolver, failure);
             failure = closeAndCapture(atmosphere, failure);
             failure = closeAndCapture(restirPreviousBuffer, failure);
             failure = closeAndCapture(restirCurrentBuffer, failure);
             failure = closeAndCapture(restirParamsBuffer, failure);
             failure = closeAndCapture(cameraBuffer, failure);
+            failure = closeAndCapture(sectionMaterialCache, failure);
+            failure = closeAndCapture(sectionMaterialAddressesBuffer, failure);
+            for (NativeBuffer retiredPalette : this.retiredPaletteBuffers) {
+                failure = closeAndCapture(retiredPalette, failure);
+            }
+            this.retiredPaletteBuffers.clear();
             failure = closeAndCapture(materialPaletteBuffer, failure);
             failure = closeAndCapture(materialBuffer, failure);
             failure = closeAndCapture(gpuLightTreeBuilder, failure);

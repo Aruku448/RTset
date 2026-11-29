@@ -41,9 +41,11 @@ import org.slf4j.Logger;
  */
 public final class SaveRegionLodLoader {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final int CACHE_MAGIC = 0x52544D35;
-    private static final int MAX_REGIONS_PER_SCAN = 16;
-    private static final int SUBMIT_THREADS = 2;
+    private static final int CACHE_MAGIC = 0x52544D39;
+    private static final int MAX_MCA_SCAN_RADIUS_CHUNKS = 1024;
+    private static final int MAX_CACHED_REGIONS = 4096;
+    private static final int MAX_REGIONS_PER_SCAN = 64;
+    private static final int SUBMIT_THREADS = 6;
     private static final AtomicInteger THREAD_ID = new AtomicInteger();
 
     private final ExecutorService executor = Executors.newFixedThreadPool(SUBMIT_THREADS, task -> {
@@ -66,6 +68,7 @@ public final class SaveRegionLodLoader {
         ResourceKey<Level> dimension,
         int camChunkX,
         int camChunkZ,
+        int nativeRadiusChunks,
         int farRadiusChunks,
         int maxLevel,
         NativeSceneBridge bridge,
@@ -85,12 +88,19 @@ public final class SaveRegionLodLoader {
         }
         ensureBlockTableUploaded(bridge);
 
-        int minRx = Math.floorDiv(camChunkX - farRadiusChunks, 32);
-        int maxRx = Math.floorDiv(camChunkX + farRadiusChunks, 32);
-        int minRz = Math.floorDiv(camChunkZ - farRadiusChunks, 32);
-        int maxRz = Math.floorDiv(camChunkZ + farRadiusChunks, 32);
+        int effectiveScanRadius = Math.min(farRadiusChunks, MAX_MCA_SCAN_RADIUS_CHUNKS);
+        if (this.regionTiers.size() >= MAX_CACHED_REGIONS * 2) {
+            this.regionTiers.clear();
+        }
+        int minRx = Math.floorDiv(camChunkX - effectiveScanRadius, 32);
+        int maxRx = Math.floorDiv(camChunkX + effectiveScanRadius, 32);
+        int minRz = Math.floorDiv(camChunkZ - effectiveScanRadius, 32);
+        int maxRz = Math.floorDiv(camChunkZ + effectiveScanRadius, 32);
         int camRx = Math.floorDiv(camChunkX, 32);
         int camRz = Math.floorDiv(camChunkZ, 32);
+        double tierOneRadius = Math.max(16.0, nativeRadiusChunks + 6.0);
+        double tierTwoRadius = Math.max(tierOneRadius + 20.0, effectiveScanRadius > 256 ? 48.0 : 64.0);
+        double tierThreeRadius = Math.max(tierTwoRadius + 48.0, effectiveScanRadius > 256 ? 128.0 : 144.0);
 
         List<long[]> candidates = new ArrayList<>();
         for (int rx = minRx; rx <= maxRx; rx++) {
@@ -103,9 +113,16 @@ public final class SaveRegionLodLoader {
                 int dx = camChunkX < minCx ? minCx - camChunkX : camChunkX > maxCx ? camChunkX - maxCx : 0;
                 int dz = camChunkZ < minCz ? minCz - camChunkZ : camChunkZ > maxCz ? camChunkZ - maxCz : 0;
                 double chunkDist = Math.hypot(dx, dz);
-                int desiredTier = (chunkDist <= 16.0 || maxLevel < 2)
-                    ? Math.min(1, maxLevel)
-                    : Math.min(2, maxLevel);
+                int desiredTier;
+                if (chunkDist <= tierOneRadius || maxLevel < 2) {
+                    desiredTier = Math.min(1, maxLevel);
+                } else if (chunkDist <= tierTwoRadius || maxLevel < 3) {
+                    desiredTier = Math.min(2, maxLevel);
+                } else if (chunkDist <= tierThreeRadius || maxLevel < 4) {
+                    desiredTier = Math.min(3, maxLevel);
+                } else {
+                    desiredTier = Math.min(4, maxLevel);
+                }
                 Integer existingTier = this.regionTiers.get(regionKey);
                 if (existingTier != null && existingTier <= desiredTier) {
                     continue;
@@ -207,15 +224,12 @@ public final class SaveRegionLodLoader {
                 }
                 Block block = entry.getValue();
                 BlockState state = block.defaultBlockState();
-                int mapRgb = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col;
-                boolean hasFluid = !state.getFluidState().isEmpty();
-                if (mapRgb == 0 && !state.isSolidRender() && !hasFluid) {
+                LodBlockAppearance.Packed packed = LodBlockAppearance.resolveStatic(name, state);
+                if (packed.isEmpty()) {
                     continue;
                 }
-                int rgba = (0xFF << 24) | (mapRgb & 0xFFFFFF);
-                // Keep proxy meshes strictly opaque (no emissive bit 2) so OpaqueNodeMesh accepts
-                // regions containing torches, lava, glowstone, etc.
-                int flags = state.canOcclude() ? 1 : 0;
+                int rgba = packed.rgba();
+                int flags = packed.flags();
                 byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
                 if (nameBytes.length > 65535) {
                     continue;

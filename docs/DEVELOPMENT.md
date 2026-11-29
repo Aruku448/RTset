@@ -16,14 +16,14 @@ Minecraft 26.2，NeoForge 26.2.0.84，Java 25。使用仓库 Gradle wrapper。Vu
 | 生命周期/捕获 | `RayTracingProbe.java`, `RayTracingScene.java`, `RtPlatformHooks.java`, `NeoForgeRayTracingHooks.java` | 启停、Loader 无关 SPI、可见 Section、多线程捕获与发布协调 |
 | 地形 LOD / Rust | `RayTracingTerrainLod.java`, `RayTracingTerrainLodScheduler.java`, `RayTracingTerrainProxyStore.java`, `NativeSceneBridge.java`, `NativeVoxelLodBuilder.java`, `SaveRegionLodLoader.java`, `MultiplayerLodCache.java`, `LoadedWorldMeshService.java`, `native/scene/` | 构建/调度代理几何、Rust 并行 `.mca` 读取与 Binary Greedy Meshing 体素 LOD、本地 `.lod` 区域缓存 |
 | 动态几何 | `DynamicEntityGeometry.java`, `DynamicInstanceRegistry.java`, `DynamicTlasInstanceWriter.java` | 快照、admission、实例身份与 TLAS 数据 |
-| RT/Vulkan | `RayTracingVulkanPass.java`, `VulkanAccelerationResources.java` | Vulkan 资源、pipeline、dispatch、同步和清理 |
-| 增量上传 | `RayTracingMaterialBuffer.java`, `PackedBufferDelta.java`, `DynamicMaterialDelta.java` | 材质/PBR 写入、实例与运动数据精确差分；上传进度仅代表已完成的写入 |
+| RT/Vulkan | `RayTracingVulkanPass.java`, `VulkanAccelerationResources.java` | Vulkan 资源、pipeline、dispatch、同步和清理；静态地形材质通过 `SectionMaterialCache` 的 4 MiB `DEVICE_LOCAL` Slab + staging copy + 地址位标签 BDA 上传 |
+| 增量上传 | `RayTracingMaterialBuffer.java`, `MaterialPalette.java`, `PackedBufferDelta.java`, `DynamicMaterialDelta.java` | 静态地形经 `uvec4` 去重材质调色板与 SlabPool 上传（32 B/tri 精模与 16 B/tri 粗 LOD）；动态实例直接差分写入原始 `vec4`（112 B/tri）以避免调色板膨胀 |
 | Shader | `RayTracingShaders.java`, `RayTracingShaderRaygen.java` | RT shader 组装与路径主循环；BSDF、相机段大气输运、发光体逻辑分别在 `RayTracingShaderBsdf`、`RayTracingShaderAtmosphereTransport`、`RayTracingShaderEmitters`；compute shader 在 `src/main/resources` |
 | Denoise/upscale | `fsr/NrdDenoiser.java`, `fsr/RtestFsr3.java`, `fsr/RtestFsr3Upscaler.java`, `fsr/DlssReconstruction.java` | NRD、FSR3 与 DLSS/RR；模式见 `RtestDenoiserMode` / `RtestUpscalerMode` |
 | 后处理 | `fsr/RtestPostProcessing.java` | 参考 Sundial 的独立后处理；不是已删除的 Sundial 降噪器 |
 | 体积云 | `fsr/CloudVolumePass.java`, `resources/rtest/shaders/cloud_*.comp` | 半分辨率积云 march，在 NRD 之后、上采样之前合成；噪声资产由 `tools/gen_cloud_noise.py` 生成 |
 | ReSTIR | `RayTracingRestirShader.java`, `RestirLayout.java`, `RayTracingShaderRaygen.java` | DI reservoir、随机 tape 后缀 replay 与 gather |
-| Sodium bridge | `SodiumTerrainMeshCache.java`, `mixin/sodium/` | 可选 Sodium 地形捕获；版本门控与回退见兼容记录 |
+| Sodium bridge | `SodiumTerrainMeshCache.java`, `mixin/sodium/`, `compat/sodium/` | 可选 Sodium 地形捕获（零对象原生 Quad 快照 + 0..15 自发光透传）；版本门控与回退见兼容记录 |
 | Render hooks | `src/main/java/com/rtest/mixin/` | Minecraft/NeoForge seam；修改前核对目标方法调用时序 |
 
 ## 渲染概览

@@ -112,6 +112,52 @@ final class RayTracingMaterialBuffer {
             * MaterialPalette.GPU_INTS_PER_TRIANGLE;
     }
 
+    static long dynamicOnlyMaterialFloatCount(int capacity) {
+        return ((long)DYNAMIC_PLACEHOLDER_TRIANGLES + DYNAMIC_ITEM_MATERIAL_TRIANGLES
+                + (long)capacity * DYNAMIC_SLOT_MATERIAL_TRIANGLES)
+            * MATERIAL_FLOATS_PER_TRIANGLE;
+    }
+
+    static void writeDynamicOnlyBuffer(NativeBuffer buffer, int capacity) {
+        try (NativeBuffer.Mapped mapped = buffer.map()) {
+            FloatBuffer destination = mapped.buffer().duplicate()
+                .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+            mapped.flushOnlyWrittenRanges();
+            writeRawPlaceholders(mapped, destination, 0);
+            clearRawDynamicSlots(mapped, destination,
+                (long)DYNAMIC_PLACEHOLDER_TRIANGLES + DYNAMIC_ITEM_MATERIAL_TRIANGLES, capacity);
+        }
+    }
+
+    static void clearDynamicOnlySlots(NativeBuffer buffer, int capacity) {
+        try (NativeBuffer.Mapped mapped = buffer.map()) {
+            FloatBuffer destination = mapped.buffer().duplicate()
+                .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+            mapped.flushOnlyWrittenRanges();
+            clearRawDynamicSlots(mapped, destination,
+                (long)DYNAMIC_PLACEHOLDER_TRIANGLES + DYNAMIC_ITEM_MATERIAL_TRIANGLES, capacity);
+        }
+    }
+
+    private static void writeRawPlaceholders(NativeBuffer.Mapped mapped, FloatBuffer destination, int staticHighWater) {
+        mapped.flushOnlyRange((long)staticHighWater * MATERIAL_FLOATS_PER_TRIANGLE * Float.BYTES,
+            (long)(DYNAMIC_PLAYER_PLACEHOLDER_MATERIAL.length
+                + DYNAMIC_ITEM_PLACEHOLDER_MATERIAL.length) * Float.BYTES);
+        destination.position(Math.multiplyExact(staticHighWater, MATERIAL_FLOATS_PER_TRIANGLE));
+        destination.put(DYNAMIC_PLAYER_PLACEHOLDER_MATERIAL);
+        destination.put(DYNAMIC_ITEM_PLACEHOLDER_MATERIAL);
+    }
+
+    private static void clearRawDynamicSlots(NativeBuffer.Mapped mapped, FloatBuffer destination,
+                                             long dynamicBase, int capacity) {
+        int dynamicStart = Math.toIntExact(Math.multiplyExact(dynamicBase, MATERIAL_FLOATS_PER_TRIANGLE));
+        int floatCount = Math.multiplyExact(
+            Math.multiplyExact(capacity, DYNAMIC_SLOT_MATERIAL_TRIANGLES), MATERIAL_FLOATS_PER_TRIANGLE);
+        if (floatCount > 0) mapped.flushOnlyRange((long)dynamicStart * Float.BYTES, (long)floatCount * Float.BYTES);
+        destination.position(dynamicStart);
+        for (int index = 0; index < floatCount; index++) destination.put(0.0F);
+    }
+
     /** Dynamic instance materials follow the reserved static span, not just live triangle count. */
     static long dynamicMaterialBase(SceneGeometry geometry) {
         return (long)geometry.materialLayout.highWaterTriangle()
@@ -306,15 +352,15 @@ final class RayTracingMaterialBuffer {
 
         /** Reuses surviving section addresses, fills freed spans first, and compacts when fragmentation grows. */
         Layout update(List<SceneGeometry.SectionGeometry> sections) {
-            return update(sections, true);
+            return update(sections, 20L);
         }
 
-        /** LOD replacement must not relocate all native materials to reclaim small holes. */
+        /** BDA static materials live per-section; keep custom indices stable until approaching the 24-bit TLAS limit. */
         Layout updatePreservingAddresses(List<SceneGeometry.SectionGeometry> sections) {
-            return update(sections, false);
+            return update(sections, 0L);
         }
 
-        private Layout update(List<SceneGeometry.SectionGeometry> sections, boolean allowCompaction) {
+        private Layout update(List<SceneGeometry.SectionGeometry> sections, long compactionDivisor) {
             if (sections.isEmpty()) return new Layout(Map.of(), 0);
             Set<SectionKey> nextKeys = new HashSet<>(sections.size());
             Map<SectionKey, Span> nextSpans = new LinkedHashMap<>();
@@ -358,9 +404,15 @@ final class RayTracingMaterialBuffer {
             for (SceneGeometry.SectionGeometry section : sections) {
                 liveTriangles = Math.addExact(liveTriangles, section.triangleCount());
             }
+            if (compactionDivisor <= 0L) {
+                if ((long)highWater > 8_000_000L) {
+                    return compact(sections);
+                }
+                return new Layout(nextSpans, highWater, free);
+            }
             long fragmentationAllowance = Math.max(
-                COMPACT_ABSOLUTE_SLACK_TRIANGLES, liveTriangles / 20L);
-            if (allowCompaction && (long)highWater > (long)liveTriangles + fragmentationAllowance) {
+                COMPACT_ABSOLUTE_SLACK_TRIANGLES, liveTriangles / compactionDivisor);
+            if ((long)highWater > (long)liveTriangles + fragmentationAllowance) {
                 return compact(sections);
             }
             return new Layout(nextSpans, highWater, free);

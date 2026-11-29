@@ -13,7 +13,7 @@ final class RayTracingPipelineContract {
     private RayTracingPipelineContract() {}
 
     static VkDescriptorSetLayoutBinding.Buffer bindings(MemoryStack stack, boolean physicalAtmosphere, boolean diagnostics) {
-        VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(physicalAtmosphere ? 47 : 35, stack);
+        VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(physicalAtmosphere ? 48 : 36, stack);
         int restirBindingStart = physicalAtmosphere ? 41 : 30;
         for (int index = 0; index < 3; index++) {
             bindings.get(restirBindingStart + index).binding(41 + index)
@@ -24,6 +24,13 @@ final class RayTracingPipelineContract {
             .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             .descriptorCount(1).stageFlags(KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR);
         bindings.get(physicalAtmosphere ? 46 : 34).binding(46)
+            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .descriptorCount(1).stageFlags(
+                KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR
+                    | KHRRayTracingPipeline.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+                    | KHRRayTracingPipeline.VK_SHADER_STAGE_ANY_HIT_BIT_KHR
+            );
+        bindings.get(physicalAtmosphere ? 47 : 35).binding(47)
             .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             .descriptorCount(1).stageFlags(
                 KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR

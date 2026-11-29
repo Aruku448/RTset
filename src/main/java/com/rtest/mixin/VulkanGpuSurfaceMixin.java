@@ -15,6 +15,68 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 /** Selects the HDR surface format when the surface exposes one. */
 @Mixin(VulkanGpuSurface.class)
 public abstract class VulkanGpuSurfaceMixin {
+    @org.spongepowered.asm.mixin.Shadow
+    private com.mojang.blaze3d.vulkan.VulkanDevice device;
+
+    @org.spongepowered.asm.mixin.Shadow
+    private boolean swapchainOutOfDate;
+
+    @org.spongepowered.asm.mixin.Shadow
+    private int currentImageIndex;
+
+    @org.spongepowered.asm.mixin.Shadow
+    public abstract void blitFromTexture(
+        com.mojang.blaze3d.systems.CommandEncoderBackend encoder,
+        com.mojang.blaze3d.textures.GpuTextureView view);
+
+    @org.spongepowered.asm.mixin.Shadow
+    public abstract void present();
+
+    @org.spongepowered.asm.mixin.Shadow
+    public abstract void acquireNextTexture() throws com.mojang.blaze3d.systems.SurfaceException;
+
+    @Unique
+    private boolean rtest$presentingInterpolated;
+
+    @Inject(method = "blitFromTexture", at = @At("HEAD"), cancellable = true)
+    private void rtest$presentInterpolatedFrame(
+        com.mojang.blaze3d.systems.CommandEncoderBackend encoder,
+        com.mojang.blaze3d.textures.GpuTextureView view,
+        org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci
+    ) {
+        if (this.rtest$presentingInterpolated || this.swapchainOutOfDate || this.currentImageIndex < 0) {
+            return;
+        }
+        com.mojang.blaze3d.textures.GpuTextureView fgView =
+            com.rtest.client.fsr.RtestFrameGeneration.prepareInterpolatedFrameForPresent(this.device, encoder, view);
+        if (fgView == null) {
+            return;
+        }
+        this.rtest$presentingInterpolated = true;
+        try {
+            this.blitFromTexture(encoder, fgView);
+            if (encoder instanceof com.mojang.blaze3d.vulkan.VulkanCommandEncoder vkEncoder) {
+                vkEncoder.submit();
+            }
+            this.present();
+            if (this.swapchainOutOfDate) {
+                ci.cancel();
+                return;
+            }
+            com.rtest.client.fsr.RtestFrameGeneration.paceBeforeRealFrame();
+            this.acquireNextTexture();
+            if (this.swapchainOutOfDate || this.currentImageIndex < 0) {
+                ci.cancel();
+            }
+        } catch (Throwable ignored) {
+            if (this.swapchainOutOfDate || this.currentImageIndex < 0) {
+                ci.cancel();
+            }
+        } finally {
+            this.rtest$presentingInterpolated = false;
+        }
+    }
+
     @org.spongepowered.asm.mixin.injection.Redirect(method = "present",
         at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkQueuePresentKHR(Lorg/lwjgl/vulkan/VkQueue;Lorg/lwjgl/vulkan/VkPresentInfoKHR;)I"))
     private int rtest$streamlinePresent(org.lwjgl.vulkan.VkQueue queue, org.lwjgl.vulkan.VkPresentInfoKHR info) {

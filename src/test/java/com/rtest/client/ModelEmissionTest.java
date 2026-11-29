@@ -99,6 +99,19 @@ public final class ModelEmissionTest {
             build.fail(SodiumTerrainMeshCache.Failure.PARTIAL_EMISSION);
             require(build.finish(0) == null, "partial Sodium emission must retain its exact CPU fallback");
         }
+        try (var build = SodiumTerrainMeshCache.open(new SodiumTerrainMeshCache.Token(0, 0, 0))) {
+            build.setModelHasAuthoredEmission(true);
+            build.appendPrimitive(null, null, Direction.UP, false, true, 7,
+                0, 0, 0, 0, 0, 0xFFFFFF,
+                1, 0, 0, 1, 0, 0xFFFFFF,
+                1, 0, 1, 1, 1, 0xFFFFFF,
+                0, 0, 1, 0, 1, 0xFFFFFF);
+            build.submitted(4);
+            var primPending = build.finish(4);
+            require(primPending != null && primPending.mesh().primitives() != null
+                && ((primPending.mesh().primitives().flags[0] >>> 2) & 0xF) == 7,
+                "primitive Sodium snapshot must preserve intermediate 0..15 emission");
+        }
     }
 
     private static SodiumTerrainMeshCache.Quad snapshot(BakedQuad quad, SodiumTerrainMeshCache.Build build) {

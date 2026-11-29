@@ -1,0 +1,89 @@
+#version 460
+// Generates a 256x256 camera-centered 2D synoptic weather & cirrus map each frame.
+// Moving synoptic FBM out of the per-step raymarch loop eliminates 9x 2D value-noise
+// evaluations per cloud/light step while keeping cloud_march and cloud_shadow 100% aligned.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D dynamicWeatherMap;
+layout(set = 0, binding = 1) uniform sampler2D staticWeatherTex;
+
+layout(push_constant) uniform WeatherMapParams {
+    vec4 cameraWindTime;  // xy = camera XZ, zw = wind XZ (blocks/s)
+    vec4 weatherControls; // x = coverage, y = rain, z = thunder, w = cirrusCoverage
+    vec4 timing;          // x = seconds, y = weatherExtent, z = unused, w = unused
+} pc;
+
+float saturate(float v) { return clamp(v, 0.0, 1.0); }
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float valueNoise2D(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm2D(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+    for (int i = 0; i < 3; i++) {
+        v += a * valueNoise2D(p);
+        p = rot * p * 2.03 + vec2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dynamicWeatherMap);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+
+    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(size);
+    float extent = max(pc.timing.y, 1000.0);
+    vec2 worldXZ = pc.cameraWindTime.xy + (uv * 2.0 - 1.0) * extent;
+    vec2 windDrift = pc.cameraWindTime.zw * (pc.timing.x * 0.30);
+    vec2 advected = worldXZ + windDrift;
+
+    float cfgCoverage = saturate(pc.weatherControls.x);
+    float rain = saturate(pc.weatherControls.y);
+    float thunder = saturate(pc.weatherControls.z);
+    float cirrusScale = saturate(pc.weatherControls.w);
+
+    vec2 p = advected * (1.0 / 22000.0);
+    float warp = fbm2D(p * 0.65 + vec2(3.7, 9.2));
+    float moisture = fbm2D(p + vec2(warp * 0.90, -warp * 0.70));
+    vec4 staticW = textureLod(staticWeatherTex, advected * (1.0 / 38000.0), 0.0);
+    moisture = mix(moisture, staticW.r, 0.28);
+
+    // Shift coverage threshold smoothly with WeatherState.cloudCoverage (0 = clear, 0.5 = balanced, 1 = overcast).
+    float lo = mix(0.72, 0.06, cfgCoverage);
+    float hi = mix(0.98, 0.42, cfgCoverage);
+    float baseCov = smoothstep(lo, hi, moisture);
+    float coverage = mix(baseCov, max(baseCov, 0.88), saturate(rain * 0.75 + thunder * 0.25));
+
+    float convection = fbm2D(p * 1.25 + vec2(11.3, 5.1));
+    convection = mix(convection, staticW.g, 0.25);
+    float cloudType = saturate(mix(smoothstep(0.22, 0.65, convection), 0.96, max(rain * 0.5, thunder)));
+
+    // High-altitude wispy cirrus streaks advected faster by upper-level jet stream.
+    vec2 cirrusPos = (worldXZ + pc.cameraWindTime.zw * (pc.timing.x * 0.95)) * (1.0 / 19000.0);
+    float cirrusWarp = fbm2D(cirrusPos * 1.4 + vec2(5.2, 1.9));
+    float cirrusRaw = fbm2D(cirrusPos * vec2(2.6, 0.9) + vec2(cirrusWarp * 1.35, -cirrusWarp * 0.6));
+    float cirrus = smoothstep(0.46, 0.82, cirrusRaw) * cirrusScale;
+
+    imageStore(dynamicWeatherMap, pixel, vec4(coverage, cloudType, cirrus, moisture));
+}

@@ -173,14 +173,29 @@ final class RayTracingShaderEmitters {
                 uint sectionIdx = emitterIndex >> 16u;
                 uint sm = lightData.values[4] + sectionIdx * 16u;
                 uint base = emitterWordBase(emitterIndex);
-                uint materialIndex = lightData.values[sm + 12u] + lightData.values[base + 15u];
-                uint materialBase = materialIndex * 2u;
-                uvec4 mat0 = materials.entries[materialBase];
-                uvec4 mat1 = materials.entries[materialBase + 1u];
+                uint localTri = lightData.values[base + 15u];
+                uint64_t emRawAddr = sectionMaterialAddresses.addrs[sectionIdx];
+                MaterialRef matRef = MaterialRef(emRawAddr & ~1ul);
+                uvec4 mat0;
+                uvec4 mat1;
+                if ((emRawAddr & 1ul) != 0ul) {
+                    uvec4 cmat = matRef.entries[localTri];
+                    vec2 c0 = unpackUnorm2x16(cmat.x);
+                    vec2 c1 = unpackUnorm2x16(cmat.y);
+                    vec2 c2 = unpackUnorm2x16(cmat.z);
+                    mat0 = uvec4(floatBitsToUint(c0.x), floatBitsToUint(c0.y),
+                                 floatBitsToUint(c1.x), floatBitsToUint(c1.y));
+                    mat1 = uvec4(floatBitsToUint(c2.x), floatBitsToUint(c2.y),
+                                 materialPalette.entries[cmat.w * 5u + 4u].z, cmat.w);
+                } else {
+                    uint materialBase = localTri * 2u;
+                    mat0 = matRef.entries[materialBase];
+                    mat1 = matRef.entries[materialBase + 1u];
+                }
                 uint palBase = mat1.w * 5u;
-                vec4 pal1 = materialPalette.entries[palBase + 1u];
-                vec4 pal2 = materialPalette.entries[palBase + 2u];
-                vec4 pal3 = materialPalette.entries[palBase + 3u];
+                vec4 pal1 = uintBitsToFloat(materialPalette.entries[palBase + 1u]);
+                vec4 pal2 = uintBitsToFloat(materialPalette.entries[palBase + 2u]);
+                vec4 pal3 = uintBitsToFloat(materialPalette.entries[palBase + 3u]);
                 vec4 tint = unpackUnorm4x8(mat1.z);
                 vec4 uv01 = uintBitsToFloat(mat0);
                 vec4 uv2 = vec4(uintBitsToFloat(mat1.xy), pal1.xy);

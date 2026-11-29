@@ -180,7 +180,7 @@ public final class VulkanResourceLifecycleTest {
         require(pass, "dstBinding(38)");
         require(pass, "dstBinding(39)");
         require(pass, "dstBinding(40)");
-        require(pass, "int[] sbtGroupOrder = {0, 1, 2, 5, 3, 4, 6};");
+        require(pass, ": new int[] {0, 1, 2, 5, 3, 4, 6};");
         String cdf = source("src/main/java/com/rtest/client/SkyCdfAcceleration.java");
         require(cdf, "encoder.destroy();");
         require(cdf, "scratch.close();");
@@ -194,8 +194,10 @@ public final class VulkanResourceLifecycleTest {
             throw new AssertionError("Sky CDF build command must be enqueued before its completion fence and submit; otherwise TLAS is unbuilt");
         }
 
+        String hooks = source("src/main/java/com/rtest/client/NeoForgeRayTracingHooks.java");
+        require(hooks, "LevelEvent.Unload");
         String probe = source("src/main/java/com/rtest/client/RayTracingProbe.java");
-        require(probe, "LevelEvent.Unload");
+        require(probe, "public static void handleLevelUnload(");
         require(probe, "stopSmokeTestResources();");
         require(probe, "Close NativeImages here, on the client/render thread");
         reject(probe, "whenComplete((ignored, failure) -> closePbrMaterials(materials))");

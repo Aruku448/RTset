@@ -1,6 +1,7 @@
 package com.rtest.client.fsr;
 
 import com.rtest.client.RayTracingClientConfig;
+import com.rtest.client.atmosphere.WeatherState;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -41,29 +42,36 @@ import org.lwjgl.vulkan.VkWriteDescriptorSet;
 final class CloudVolumePass implements AutoCloseable {
     private static final int MARCH_PUSH_BYTES = 128;
     private static final int SHADOW_PUSH_BYTES = 48;
+    private static final int WEATHER_MAP_PUSH_BYTES = 48;
     private static final int COMPOSITE_PUSH_BYTES = 16;
-    private static final int FRAME_UBO_BYTES = 128;
-    private static final int MARCH_BINDINGS = 10;
+    private static final int FRAME_UBO_BYTES = 176;
+    private static final int MARCH_BINDINGS = 12;
     private static final int SHADOW_BINDINGS = 6;
-    private static final int TEMPORAL_BINDINGS = 5;
+    private static final int WEATHER_MAP_BINDINGS = 2;
+    private static final int TEMPORAL_BINDINGS = 6;
     private static final int COMPOSITE_BINDINGS = 3;
 
     private static final int SHAPE_SIZE = 128;
     private static final int DETAIL_SIZE = 64;
     private static final int WEATHER_SIZE = 512;
+    private static final int WEATHER_MAP_SIZE = 256;
+    private static final float WEATHER_EXTENT = 36000.0F;
     static final int SHADOW_SIZE = 512;
 
     private final RtestVulkanContext context;
     private final RtestVulkanImage sceneColor;
     private final RtestVulkanImage depth;
     private final RtestVulkanImage aov;
+    private final RtestVulkanImage cloudDepth;
     private final RtestVulkanImage[] resolvedAov;
     private final RtestVulkanImage shadowMap;
+    private final RtestVulkanImage dynamicWeather;
     private final RtestVulkanImage shape;
     private final RtestVulkanImage detail;
     private final RtestVulkanImage cells;
     private final RtestVulkanImage weather;
     private final RtestVulkanImage skyFallback;
+    private final RtestVulkanImage transmittanceFallback;
     private final RtestVulkanBuffer shapeUpload;
     private final RtestVulkanBuffer detailUpload;
     private final RtestVulkanBuffer cellsUpload;
@@ -75,6 +83,7 @@ final class CloudVolumePass implements AutoCloseable {
     private final int halfWidth;
     private final int halfHeight;
 
+    private long weatherMapSetLayout, weatherMapLayout, weatherMapPipeline, weatherMapPool, weatherMapSet;
     private long marchSetLayout, marchLayout, marchPipeline, marchPool, marchSet;
     private long shadowSetLayout, shadowLayout, shadowPipeline, shadowPool, shadowSet;
     private long temporalSetLayout, temporalLayout, temporalPipeline, temporalPool;
@@ -82,6 +91,7 @@ final class CloudVolumePass implements AutoCloseable {
     private long compositeSetLayout, compositeLayout, compositePipeline, compositePool;
     private final long[] compositeSets = new long[2];
     private long skyView;
+    private long transmittanceView;
     private RtestFsrCamera prevCamera;
     private int frameIndex;
     private int pingPong;
@@ -89,10 +99,12 @@ final class CloudVolumePass implements AutoCloseable {
     private boolean destroyed;
 
     private CloudVolumePass(RtestVulkanContext context, RtestVulkanImage sceneColor, RtestVulkanImage depth,
-                            RtestVulkanImage aov, RtestVulkanImage[] resolvedAov, RtestVulkanImage shadowMap,
-                            RtestVulkanImage shape,
+                            RtestVulkanImage aov, RtestVulkanImage cloudDepth,
+                            RtestVulkanImage[] resolvedAov, RtestVulkanImage shadowMap,
+                            RtestVulkanImage dynamicWeather, RtestVulkanImage shape,
                             RtestVulkanImage detail, RtestVulkanImage cells, RtestVulkanImage weather,
-                            RtestVulkanImage skyFallback, RtestVulkanBuffer shapeUpload,
+                            RtestVulkanImage skyFallback, RtestVulkanImage transmittanceFallback,
+                            RtestVulkanBuffer shapeUpload,
                             RtestVulkanBuffer detailUpload, RtestVulkanBuffer cellsUpload,
                             RtestVulkanBuffer weatherUpload, RtestVulkanBuffer frameUbo,
                             long sampler3D, long sampler2D, long sampler2DClamp,
@@ -101,13 +113,16 @@ final class CloudVolumePass implements AutoCloseable {
         this.sceneColor = sceneColor;
         this.depth = depth;
         this.aov = aov;
+        this.cloudDepth = cloudDepth;
         this.resolvedAov = resolvedAov;
         this.shadowMap = shadowMap;
+        this.dynamicWeather = dynamicWeather;
         this.shape = shape;
         this.detail = detail;
         this.cells = cells;
         this.weather = weather;
         this.skyFallback = skyFallback;
+        this.transmittanceFallback = transmittanceFallback;
         this.shapeUpload = shapeUpload;
         this.detailUpload = detailUpload;
         this.cellsUpload = cellsUpload;
@@ -128,13 +143,16 @@ final class CloudVolumePass implements AutoCloseable {
         long sampler2D = 0L;
         long sampler2DClamp = shadowSampler;
         RtestVulkanImage aov = null;
+        RtestVulkanImage cloudDepth = null;
         RtestVulkanImage resolved0 = null;
         RtestVulkanImage resolved1 = null;
+        RtestVulkanImage dynamicWeather = null;
         RtestVulkanImage shape = null;
         RtestVulkanImage detail = null;
         RtestVulkanImage cells = null;
         RtestVulkanImage weather = null;
         RtestVulkanImage skyFallback = null;
+        RtestVulkanImage transmittanceFallback = null;
         RtestVulkanBuffer shapeUpload = null;
         RtestVulkanBuffer detailUpload = null;
         RtestVulkanBuffer cellsUpload = null;
@@ -143,12 +161,16 @@ final class CloudVolumePass implements AutoCloseable {
         try {
             aov = context.createImage2D(halfWidth, halfHeight, VK12.VK_FORMAT_R16G16B16A16_SFLOAT,
                     VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT, "cloud AOV");
+            cloudDepth = context.createImage2D(halfWidth, halfHeight, VK12.VK_FORMAT_R16_SFLOAT,
+                    VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT, "cloud depth");
             resolved0 = context.createImage2D(halfWidth, halfHeight, VK12.VK_FORMAT_R16G16B16A16_SFLOAT,
                     VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT
                             | VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT, "cloud resolved AOV 0");
             resolved1 = context.createImage2D(halfWidth, halfHeight, VK12.VK_FORMAT_R16G16B16A16_SFLOAT,
                     VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT
                             | VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT, "cloud resolved AOV 1");
+            dynamicWeather = context.createImage2D(WEATHER_MAP_SIZE, WEATHER_MAP_SIZE, VK12.VK_FORMAT_R8G8B8A8_UNORM,
+                    VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT, "cloud dynamic weather");
             shape = context.createImage3D(SHAPE_SIZE, SHAPE_SIZE, SHAPE_SIZE, VK12.VK_FORMAT_R8G8_UNORM,
                     VK12.VK_IMAGE_USAGE_SAMPLED_BIT | VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT, "cloud shape noise");
             detail = context.createImage3D(DETAIL_SIZE, DETAIL_SIZE, DETAIL_SIZE, VK12.VK_FORMAT_R8G8B8A8_UNORM,
@@ -160,6 +182,8 @@ final class CloudVolumePass implements AutoCloseable {
             // 1x1 placeholder keeps binding 7 valid when Prime atmosphere is disabled.
             skyFallback = context.createImage2D(1, 1, VK12.VK_FORMAT_R32G32B32A32_SFLOAT,
                     VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT, "cloud sky fallback");
+            transmittanceFallback = context.createImage2D(1, 1, VK12.VK_FORMAT_R16G16B16A16_SFLOAT,
+                    VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT, "cloud transmittance fallback");
             shapeUpload = uploadBuffer(context, "/rtest/cloud/cloud_shape.rg8.bin", "cloud shape staging");
             detailUpload = uploadBuffer(context, "/rtest/cloud/cloud_detail.rgba8.bin", "cloud detail staging");
             cellsUpload = uploadBuffer(context, "/rtest/cloud/cloud_cells.rgba8.bin", "cloud cells staging");
@@ -168,9 +192,9 @@ final class CloudVolumePass implements AutoCloseable {
                     true, "cloud frame UBO");
             sampler3D = context.createSampler(true, 0);
             sampler2D = context.createSampler(true, 0);
-            CloudVolumePass pass = new CloudVolumePass(context, sceneColor, depth, aov,
-                    new RtestVulkanImage[]{resolved0, resolved1}, shadowMap, shape, detail, cells, weather,
-                    skyFallback, shapeUpload, detailUpload, cellsUpload, weatherUpload, frameUbo,
+            CloudVolumePass pass = new CloudVolumePass(context, sceneColor, depth, aov, cloudDepth,
+                    new RtestVulkanImage[]{resolved0, resolved1}, shadowMap, dynamicWeather, shape, detail, cells, weather,
+                    skyFallback, transmittanceFallback, shapeUpload, detailUpload, cellsUpload, weatherUpload, frameUbo,
                     sampler3D, sampler2D, sampler2DClamp, halfWidth, halfHeight);
             pass.createPipelines();
             return pass;
@@ -184,11 +208,14 @@ final class CloudVolumePass implements AutoCloseable {
             closeQuietly(shapeUpload, error);
             closeQuietly(weather, error);
             closeQuietly(cells, error);
+            closeQuietly(transmittanceFallback, error);
             closeQuietly(skyFallback, error);
             closeQuietly(detail, error);
             closeQuietly(shape, error);
+            closeQuietly(dynamicWeather, error);
             closeQuietly(resolved1, error);
             closeQuietly(resolved0, error);
+            closeQuietly(cloudDepth, error);
             closeQuietly(aov, error);
             throw error;
         }
@@ -241,10 +268,25 @@ final class CloudVolumePass implements AutoCloseable {
     private void createPipelines() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer pointer = stack.mallocLong(1);
+            VkDescriptorSetLayoutBinding.Buffer weatherMapBindings =
+                    VkDescriptorSetLayoutBinding.calloc(WEATHER_MAP_BINDINGS, stack);
+            weatherMapBindings.get(0).binding(0).descriptorCount(1)
+                    .stageFlags(VK12.VK_SHADER_STAGE_COMPUTE_BIT)
+                    .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            weatherMapBindings.get(1).binding(1).descriptorCount(1)
+                    .stageFlags(VK12.VK_SHADER_STAGE_COMPUTE_BIT)
+                    .descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            VK12.vkCreateDescriptorSetLayout(context.vkDevice(),
+                    VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(weatherMapBindings),
+                    null, pointer);
+            weatherMapSetLayout = pointer.get(0);
+            weatherMapLayout = createPipelineLayout(stack, weatherMapSetLayout, WEATHER_MAP_PUSH_BYTES);
+            weatherMapPipeline = createPipeline(stack, weatherMapLayout, "/rtest/shaders/cloud_weather_map.comp.spv");
+
             VkDescriptorSetLayoutBinding.Buffer marchBindings = VkDescriptorSetLayoutBinding.calloc(MARCH_BINDINGS, stack);
             for (int index = 0; index < MARCH_BINDINGS; index++) {
                 int type = index == 8 ? VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                        : (index == 0 || (index >= 5 && index <= 7))
+                        : (index == 0 || (index >= 5 && index <= 7) || index == 10 || index == 11)
                                 ? VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                                 : VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 marchBindings.get(index).binding(index).descriptorCount(1)
@@ -303,16 +345,19 @@ final class CloudVolumePass implements AutoCloseable {
             compositeLayout = createPipelineLayout(stack, compositeSetLayout, COMPOSITE_PUSH_BYTES);
             compositePipeline = createPipeline(stack, compositeLayout, "/rtest/shaders/cloud_composite.comp.spv");
 
+            weatherMapPool = createPool(stack, WEATHER_MAP_BINDINGS, 1);
             marchPool = createPool(stack, MARCH_BINDINGS, 1);
             shadowPool = createPool(stack, SHADOW_BINDINGS, 1);
             temporalPool = createPool(stack, TEMPORAL_BINDINGS * 2, 2);
             compositePool = createPool(stack, COMPOSITE_BINDINGS * 2, 2);
+            weatherMapSet = allocateSet(stack, weatherMapPool, weatherMapSetLayout);
             marchSet = allocateSet(stack, marchPool, marchSetLayout);
             shadowSet = allocateSet(stack, shadowPool, shadowSetLayout);
             temporalSets[0] = allocateSet(stack, temporalPool, temporalSetLayout);
             temporalSets[1] = allocateSet(stack, temporalPool, temporalSetLayout);
             compositeSets[0] = allocateSet(stack, compositePool, compositeSetLayout);
             compositeSets[1] = allocateSet(stack, compositePool, compositeSetLayout);
+            writeWeatherMapDescriptors(stack);
             writeMarchDescriptors(stack);
             writeShadowDescriptors(stack);
             writeTemporalDescriptors(stack, 0);
@@ -392,6 +437,21 @@ final class CloudVolumePass implements AutoCloseable {
         return pointer.get(0);
     }
 
+    private void writeWeatherMapDescriptors(MemoryStack stack) {
+        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(WEATHER_MAP_BINDINGS, stack);
+        VkDescriptorImageInfo.Buffer images = VkDescriptorImageInfo.calloc(WEATHER_MAP_BINDINGS, stack);
+        images.get(0).imageView(dynamicWeather.view()).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+        images.get(1).sampler(sampler2D).imageView(weather.view())
+                .imageLayout(VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        writes.get(0).sType$Default().dstSet(weatherMapSet).dstBinding(0).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .pImageInfo(VkDescriptorImageInfo.create(images.get(0).address(), 1));
+        writes.get(1).sType$Default().dstSet(weatherMapSet).dstBinding(1).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .pImageInfo(VkDescriptorImageInfo.create(images.get(1).address(), 1));
+        VK12.vkUpdateDescriptorSets(context.vkDevice(), writes, null);
+    }
+
     private void writeMarchDescriptors(MemoryStack stack) {
         VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(MARCH_BINDINGS, stack);
         VkDescriptorImageInfo.Buffer images = VkDescriptorImageInfo.calloc(MARCH_BINDINGS - 1, stack);
@@ -407,18 +467,20 @@ final class CloudVolumePass implements AutoCloseable {
                 case 1 -> info.sampler(sampler3D).imageView(shape.view());
                 case 2 -> info.sampler(sampler3D).imageView(detail.view());
                 case 3 -> info.sampler(sampler2D).imageView(cells.view());
-                case 4 -> info.sampler(sampler2D).imageView(weather.view());
+                case 4 -> info.sampler(sampler2DClamp).imageView(dynamicWeather.view());
                 case 5 -> info.imageView(depth.view());
                 case 6 -> info.imageView(sceneColor.view());
                 case 7 -> info.imageView(skyFallback.view());
                 case 9 -> info.sampler(sampler2DClamp).imageView(shadowMap.view());
+                case 10 -> info.imageView(cloudDepth.view());
+                case 11 -> info.imageView(transmittanceFallback.view());
                 default -> throw new AssertionError();
             }
-            if (index >= 1 && index <= 4) {
+            if (index >= 1 && index <= 3) {
                 info.imageLayout(VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             }
             writes.get(index).sType$Default().dstSet(marchSet).dstBinding(index).descriptorCount(1)
-                    .descriptorType((index == 0 || (index >= 5 && index <= 7))
+                    .descriptorType((index == 0 || (index >= 5 && index <= 7) || index == 10 || index == 11)
                             ? VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                             : VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     .pImageInfo(VkDescriptorImageInfo.create(info.address(), 1));
@@ -443,8 +505,8 @@ final class CloudVolumePass implements AutoCloseable {
                         .imageLayout(VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 case 3 -> info.sampler(sampler2D).imageView(cells.view())
                         .imageLayout(VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                case 4 -> info.sampler(sampler2D).imageView(weather.view())
-                        .imageLayout(VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                case 4 -> info.sampler(sampler2DClamp).imageView(dynamicWeather.view())
+                        .imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
                 default -> throw new AssertionError();
             }
             writes.get(index).sType$Default().dstSet(shadowSet).dstBinding(index).descriptorCount(1)
@@ -463,12 +525,13 @@ final class CloudVolumePass implements AutoCloseable {
     private void writeTemporalDescriptors(MemoryStack stack, int ping) {
         int historyIndex = 1 - ping;
         VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(TEMPORAL_BINDINGS, stack);
-        VkDescriptorImageInfo.Buffer images = VkDescriptorImageInfo.calloc(4, stack);
+        VkDescriptorImageInfo.Buffer images = VkDescriptorImageInfo.calloc(5, stack);
         images.get(0).imageView(resolvedAov[ping].view()).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         images.get(1).imageView(aov.view()).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         images.get(2).sampler(sampler2DClamp).imageView(resolvedAov[historyIndex].view())
                 .imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         images.get(3).imageView(depth.view()).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+        images.get(4).imageView(cloudDepth.view()).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         for (int index = 0; index < 4; index++) {
             writes.get(index).sType$Default().dstSet(temporalSets[ping]).dstBinding(index).descriptorCount(1)
                     .descriptorType(index == 2
@@ -480,6 +543,9 @@ final class CloudVolumePass implements AutoCloseable {
                 .buffer(frameUbo.handle()).offset(0L).range(FRAME_UBO_BYTES);
         writes.get(4).sType$Default().dstSet(temporalSets[ping]).dstBinding(4).descriptorCount(1)
                 .descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo(bufferInfo);
+        writes.get(5).sType$Default().dstSet(temporalSets[ping]).dstBinding(5).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .pImageInfo(VkDescriptorImageInfo.create(images.get(4).address(), 1));
         VK12.vkUpdateDescriptorSets(context.vkDevice(), writes, null);
     }
 
@@ -514,9 +580,29 @@ final class CloudVolumePass implements AutoCloseable {
         }
     }
 
+    /** Points the cloud pass at the Prime directional solar transmittance LUT (0 restores fallback). */
+    void setTransmittanceLut(long view) {
+        if (view == this.transmittanceView) {
+            return;
+        }
+        this.transmittanceView = view;
+        long imageView = view != 0L ? view : this.transmittanceFallback.view();
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkDescriptorImageInfo info = VkDescriptorImageInfo.calloc(stack)
+                    .imageView(imageView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+            VkWriteDescriptorSet.Buffer write = VkWriteDescriptorSet.calloc(1, stack)
+                    .sType$Default().dstSet(marchSet).dstBinding(11).descriptorCount(1)
+                    .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                    .pImageInfo(VkDescriptorImageInfo.create(info.address(), 1));
+            VK12.vkUpdateDescriptorSets(context.vkDevice(), write, null);
+        }
+    }
+
     void record(VkCommandBuffer commandBuffer, RtestFsrCamera camera,
                 float sunX, float sunY, float sunZ, float sunIntensity, float seconds,
-                float atmosphereEyeRadiusKm, float rain, float thunder) {
+                float atmosphereEyeRadiusKm, float rain, float thunder, WeatherState weatherState,
+                float moonX, float moonY, float moonZ, float moonIrradiance) {
+        WeatherState ws = weatherState != null ? weatherState : WeatherState.clearDefaults();
         try (MemoryStack stack = MemoryStack.stackPush()) {
             if (!uploaded) {
                 uploadImages(commandBuffer, stack);
@@ -524,10 +610,10 @@ final class CloudVolumePass implements AutoCloseable {
             float tanX = 1.0F / Math.max(camera.projectionM00(), 1.0e-6F);
             float tanY = 1.0F / Math.max(camera.projectionM11(), 1.0e-6F);
             RayTracingClientConfig config = RayTracingClientConfig.INSTANCE;
-            float coverage = config.cloudCoverage.get().floatValue();
-            float density = config.cloudDensity.get().floatValue();
-            float baseY = config.cloudBaseY.get().floatValue();
-            float thickness = config.cloudThickness.get().floatValue();
+            float coverage = ws.cloudCoverage();
+            float density = ws.cloudDensity();
+            float baseY = ws.cloudBaseY();
+            float thickness = ws.cloudThickness();
             float brightness = config.cloudBrightness.get().floatValue();
             float ambient = config.cloudAmbient.get().floatValue();
             float viewSteps = config.cloudViewSteps.get().floatValue();
@@ -545,9 +631,12 @@ final class CloudVolumePass implements AutoCloseable {
             put(uboData, 48, camera.upX(), camera.upY(), camera.upZ(), (float) camera.y());
             put(uboData, 64, prev.forwardX(), prev.forwardY(), prev.forwardZ(), prevTanX);
             put(uboData, 80, prev.rightX(), prev.rightY(), prev.rightZ(), prevTanY);
-            put(uboData, 96, prev.upX(), prev.upY(), prev.upZ(), 2463.0F);
+            put(uboData, 96, prev.upX(), prev.upY(), prev.upZ(), ws.cloudMidY());
             put(uboData, 112, (float) (camera.x() - prev.x()), (float) (camera.y() - prev.y()),
                     (float) (camera.z() - prev.z()), 0.0F);
+            put(uboData, 128, ws.windX(), ws.windZ(), ws.cirrusCoverage(), ws.lightningFlash());
+            put(uboData, 144, ws.cloudAlbedo(), ws.overcast(), ws.sunDirectAtten(), ws.rainMistDensity());
+            put(uboData, 160, moonX, moonY, moonZ, Math.max(moonIrradiance, 0.0F));
             uboData.position(0);
             frameUbo.put(0L, uboData);
 
@@ -557,24 +646,27 @@ final class CloudVolumePass implements AutoCloseable {
             put(push, 32, camera.rightX(), camera.rightY(), camera.rightZ(), tanY);
             put(push, 48, camera.upX(), camera.upY(), camera.upZ(), atmosphereEyeRadiusKm);
             put(push, 64, sunX, sunY, sunZ, Math.clamp(rain, 0.0F, 1.0F));
-            float warm = Math.clamp(1.0F - Math.max(sunY, 0.0F), 0.0F, 1.0F);
-            // Neutral white at noon (1.0, 0.98, 0.95), warm amber at sunset.
-            float red = sunIntensity * brightness;
-            float green = (1.0F - 0.34F * warm) * 0.98F * sunIntensity * brightness;
-            float blue = (1.0F - 0.62F * warm) * 0.95F * sunIntensity * brightness;
-            // Night keeps a small neutral ambient so clouds are not pure black.
-            float night = Math.clamp(-sunY * 4.0F, 0.0F, 1.0F);
-            red = red * (1.0F - 0.85F * night) + 0.04F * night;
-            green = green * (1.0F - 0.85F * night) + 0.05F * night;
-            blue = blue * (1.0F - 0.85F * night) + 0.08F * night;
-            put(push, 80, red, green, blue, ambient);
+            // Pass neutral solar irradiance; cloud_march.comp applies single sunset curve + sunDirectAtten.
+            float solarBase = Math.max(sunIntensity * brightness, 0.0F);
+            put(push, 80, solarBase, solarBase, solarBase, ambient);
             put(push, 96, coverage, density, baseY, thickness);
-            // Reference horizontal scale and noise origin; double math keeps the
-            // weather field stable when the player moves far from the origin.
             double scroll = seconds * 2.2;
             double originX = (camera.x() + scroll) * (2200.0 / Math.max(thickness, 1.0F));
             double originZ = camera.z() * (2200.0 / Math.max(thickness, 1.0F));
-            put(push, 112, viewSteps, lightSteps, (float)originX, (float)originZ);
+            put(push, 112, viewSteps, lightSteps, (float) originX, (float) originZ);
+
+            ByteBuffer weatherMapPush = stack.malloc(WEATHER_MAP_PUSH_BYTES).order(ByteOrder.nativeOrder());
+            put(weatherMapPush, 0, (float) camera.x(), (float) camera.z(), ws.windX(), ws.windZ());
+            put(weatherMapPush, 16, coverage, Math.clamp(rain, 0.0F, 1.0F), Math.clamp(thunder, 0.0F, 1.0F),
+                    ws.cirrusCoverage());
+            put(weatherMapPush, 32, seconds, WEATHER_EXTENT, 0.0F, 0.0F);
+            VK12.vkCmdBindPipeline(commandBuffer, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, weatherMapPipeline);
+            VK12.vkCmdBindDescriptorSets(commandBuffer, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, weatherMapLayout,
+                    0, stack.longs(weatherMapSet), null);
+            VK12.vkCmdPushConstants(commandBuffer, weatherMapLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT,
+                    0, weatherMapPush);
+            VK12.vkCmdDispatch(commandBuffer, (WEATHER_MAP_SIZE + 7) / 8, (WEATHER_MAP_SIZE + 7) / 8, 1);
+            computeBarrier(commandBuffer, stack);
 
             ByteBuffer shadowPush = stack.malloc(SHADOW_PUSH_BYTES).order(ByteOrder.nativeOrder());
             put(shadowPush, 0, sunX, sunY, sunZ, seconds);
@@ -584,14 +676,18 @@ final class CloudVolumePass implements AutoCloseable {
             VK12.vkCmdBindDescriptorSets(commandBuffer, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, shadowLayout,
                     0, stack.longs(shadowSet), null);
             VK12.vkCmdPushConstants(commandBuffer, shadowLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, shadowPush);
-            VK12.vkCmdDispatch(commandBuffer, (SHADOW_SIZE + 7) / 8, (SHADOW_SIZE + 7) / 8, 1);
+            int shadowDispatchX = historyValid ? ((SHADOW_SIZE + 1) / 2 + 7) / 8 : (SHADOW_SIZE + 7) / 8;
+            int shadowDispatchY = historyValid ? ((SHADOW_SIZE + 1) / 2 + 7) / 8 : (SHADOW_SIZE + 7) / 8;
+            VK12.vkCmdDispatch(commandBuffer, shadowDispatchX, shadowDispatchY, 1);
             computeBarrier(commandBuffer, stack);
 
             VK12.vkCmdBindPipeline(commandBuffer, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, marchPipeline);
             VK12.vkCmdBindDescriptorSets(commandBuffer, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, marchLayout,
                     0, stack.longs(marchSet), null);
             VK12.vkCmdPushConstants(commandBuffer, marchLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, push);
-            VK12.vkCmdDispatch(commandBuffer, (halfWidth + 7) / 8, (halfHeight + 7) / 8, 1);
+            int marchDispatchX = historyValid ? ((halfWidth + 1) / 2 + 7) / 8 : (halfWidth + 7) / 8;
+            int marchDispatchY = historyValid ? ((halfHeight + 1) / 2 + 7) / 8 : (halfHeight + 7) / 8;
+            VK12.vkCmdDispatch(commandBuffer, marchDispatchX, marchDispatchY, 1);
             computeBarrier(commandBuffer, stack);
 
             VK12.vkCmdBindPipeline(commandBuffer, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, temporalPipeline);
@@ -639,9 +735,15 @@ final class CloudVolumePass implements AutoCloseable {
                 VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK12.VK_ACCESS_TRANSFER_WRITE_BIT);
         transition(commandBuffer, stack, skyFallback.image(), VK12.VK_IMAGE_LAYOUT_UNDEFINED,
                 VK12.VK_IMAGE_LAYOUT_GENERAL, 0, VK12.VK_ACCESS_SHADER_READ_BIT);
+        transition(commandBuffer, stack, transmittanceFallback.image(), VK12.VK_IMAGE_LAYOUT_UNDEFINED,
+                VK12.VK_IMAGE_LAYOUT_GENERAL, 0, VK12.VK_ACCESS_SHADER_READ_BIT);
         transition(commandBuffer, stack, resolvedAov[0].image(), VK12.VK_IMAGE_LAYOUT_UNDEFINED,
                 VK12.VK_IMAGE_LAYOUT_GENERAL, 0, VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT);
         transition(commandBuffer, stack, resolvedAov[1].image(), VK12.VK_IMAGE_LAYOUT_UNDEFINED,
+                VK12.VK_IMAGE_LAYOUT_GENERAL, 0, VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT);
+        transition(commandBuffer, stack, cloudDepth.image(), VK12.VK_IMAGE_LAYOUT_UNDEFINED,
+                VK12.VK_IMAGE_LAYOUT_GENERAL, 0, VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT);
+        transition(commandBuffer, stack, dynamicWeather.image(), VK12.VK_IMAGE_LAYOUT_UNDEFINED,
                 VK12.VK_IMAGE_LAYOUT_GENERAL, 0, VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT);
         VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
         copy.bufferOffset(0L).bufferRowLength(0).bufferImageHeight(0);
@@ -662,6 +764,9 @@ final class CloudVolumePass implements AutoCloseable {
                 .aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1)
                 .baseArrayLayer(0).layerCount(1);
         VK12.vkCmdClearColorImage(commandBuffer, skyFallback.image(), VK12.VK_IMAGE_LAYOUT_GENERAL,
+                clear, clearRange);
+        clear.float32(0, 1.0F).float32(1, 1.0F).float32(2, 1.0F).float32(3, 1.0F);
+        VK12.vkCmdClearColorImage(commandBuffer, transmittanceFallback.image(), VK12.VK_IMAGE_LAYOUT_GENERAL,
                 clear, clearRange);
         copy.imageExtent().set(WEATHER_SIZE, WEATHER_SIZE, 1);
         VK12.vkCmdCopyBufferToImage(commandBuffer, cellsUpload.handle(), cells.image(),
@@ -717,18 +822,22 @@ final class CloudVolumePass implements AutoCloseable {
         }
         destroyed = true;
         var vk = context.vkDevice();
+        if (weatherMapPipeline != 0L) VK12.vkDestroyPipeline(vk, weatherMapPipeline, null);
         if (marchPipeline != 0L) VK12.vkDestroyPipeline(vk, marchPipeline, null);
         if (shadowPipeline != 0L) VK12.vkDestroyPipeline(vk, shadowPipeline, null);
         if (temporalPipeline != 0L) VK12.vkDestroyPipeline(vk, temporalPipeline, null);
         if (compositePipeline != 0L) VK12.vkDestroyPipeline(vk, compositePipeline, null);
+        if (weatherMapLayout != 0L) VK12.vkDestroyPipelineLayout(vk, weatherMapLayout, null);
         if (marchLayout != 0L) VK12.vkDestroyPipelineLayout(vk, marchLayout, null);
         if (shadowLayout != 0L) VK12.vkDestroyPipelineLayout(vk, shadowLayout, null);
         if (temporalLayout != 0L) VK12.vkDestroyPipelineLayout(vk, temporalLayout, null);
         if (compositeLayout != 0L) VK12.vkDestroyPipelineLayout(vk, compositeLayout, null);
+        if (weatherMapPool != 0L) VK12.vkDestroyDescriptorPool(vk, weatherMapPool, null);
         if (marchPool != 0L) VK12.vkDestroyDescriptorPool(vk, marchPool, null);
         if (shadowPool != 0L) VK12.vkDestroyDescriptorPool(vk, shadowPool, null);
         if (temporalPool != 0L) VK12.vkDestroyDescriptorPool(vk, temporalPool, null);
         if (compositePool != 0L) VK12.vkDestroyDescriptorPool(vk, compositePool, null);
+        if (weatherMapSetLayout != 0L) VK12.vkDestroyDescriptorSetLayout(vk, weatherMapSetLayout, null);
         if (marchSetLayout != 0L) VK12.vkDestroyDescriptorSetLayout(vk, marchSetLayout, null);
         if (shadowSetLayout != 0L) VK12.vkDestroyDescriptorSetLayout(vk, shadowSetLayout, null);
         if (temporalSetLayout != 0L) VK12.vkDestroyDescriptorSetLayout(vk, temporalSetLayout, null);
@@ -742,11 +851,14 @@ final class CloudVolumePass implements AutoCloseable {
         cellsUpload.close();
         weather.close();
         cells.close();
+        transmittanceFallback.close();
         skyFallback.close();
         detail.close();
         shape.close();
+        dynamicWeather.close();
         resolvedAov[1].close();
         resolvedAov[0].close();
+        cloudDepth.close();
         aov.close();
     }
 }

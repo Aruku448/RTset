@@ -1,0 +1,253 @@
+#version 460
+// 3D temporal froxel volumetric fog & local-light in-scattering injection pass (160x90x64).
+// Injects height-exponential weather mist, cloud-shadowed solar scattering, overcast ambient,
+// lightning flashes, and dynamic local block lights (torches/lanterns/lava) from lightData.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image3D froxelOut;
+layout(set = 0, binding = 1) uniform sampler3D froxelHistory;
+layout(set = 0, binding = 2) uniform sampler2D cloudShadowMap;
+
+layout(set = 0, binding = 3, std140) uniform FroxelParams {
+    vec4 currPosTime;       // xyz = camera world pos, w = seconds
+    vec4 currForwardTanX;   // xyz = forward, w = tan(half fov x)
+    vec4 currRightTanY;     // xyz = right, w = tan(half fov y)
+    vec4 currUpNearFar;     // xyz = up, w = nearZ (0.5)
+    vec4 prevPosFar;        // xyz = prev camera world pos, w = farZ (160.0)
+    vec4 prevForwardTanX;   // xyz = prev forward, w = prev tanX
+    vec4 prevRightTanY;     // xyz = prev right, w = prev tanY
+    vec4 prevUpHistory;     // xyz = prev up, w = historyValid (0/1)
+    vec4 sunDirDaylight;    // xyz = sun direction, w = daylight (0..1)
+    vec4 weatherMist;       // x = rainMistDensity, y = heightFalloff, z = sunDirectAtten, w = lightningFlash
+    vec4 weatherState;      // x = rain, y = thunder, z = overcast, w = cloudMidY
+    vec4 sceneOriginFrame;  // xyz = scene geometry origin (for lightData local coords), w = frameIndex
+    vec4 flashPosIntensity; // xyz = flashlight world pos, w = intensity
+    vec4 flashDirCosInner;  // xyz = normalized beam dir, w = cosInner
+    vec4 flashColCosOuter;  // rgb = beam color, w = cosOuter
+} ubo;
+
+layout(set = 0, binding = 4, std430) readonly buffer LightDataBuffer {
+    uint values[];
+} lightData;
+
+const float PI = 3.14159265359;
+const float SHADOW_EXTENT = 24000.0;
+const uint LIGHT_HEADER_WORDS = 8u;
+const uint LIGHT_NODE_WORDS = 8u;
+const uint LIGHT_EMITTER_WORDS = 16u;
+const uint LIGHT_LEAF_FLAG = 0x80000000u;
+const uint LIGHT_NO_EMITTER = 0xffffffffu;
+
+float saturate(float v) { return clamp(v, 0.0, 1.0); }
+
+float phaseHG(float cosTheta, float g) {
+    float gg = g * g;
+    return (1.0 - gg) / (4.0 * PI * pow(max(1.0 + gg - 2.0 * g * cosTheta, 1.0e-4), 1.5));
+}
+
+float hash13(vec3 p3) {
+    p3 = fract(p3 * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float sliceToDepth(float sliceNorm, float nearZ, float farZ) {
+    return nearZ * pow(farZ / nearZ, sliceNorm);
+}
+
+float depthToSlice(float viewZ, float nearZ, float farZ) {
+    return log(max(viewZ, nearZ) / nearZ) / log(farZ / nearZ);
+}
+
+float lightNodeFloat(uint nodesBase, uint node, uint word) {
+    return uintBitsToFloat(lightData.values[nodesBase + node * LIGHT_NODE_WORDS + word]);
+}
+
+float lightNodeDist2(uint nodesBase, uint node, vec3 point) {
+    vec3 mn = vec3(lightNodeFloat(nodesBase, node, 0u), lightNodeFloat(nodesBase, node, 1u), lightNodeFloat(nodesBase, node, 2u));
+    vec3 mx = vec3(lightNodeFloat(nodesBase, node, 4u), lightNodeFloat(nodesBase, node, 5u), lightNodeFloat(nodesBase, node, 6u));
+    vec3 d = point - clamp(point, mn, mx);
+    return dot(d, d) + lightNodeFloat(nodesBase, node, 7u);
+}
+
+uint walkLightTree(uint nodesBase, uint forwardBase, vec3 point, inout float value, inout float pdf) {
+    uint node = 0u;
+    for (uint depth = 0u; depth < 32u; depth++) {
+        uint child = lightData.values[forwardBase + node];
+        if ((child & LIGHT_LEAF_FLAG) != 0u) return child & 0x7fffffffu;
+        uint left = child;
+        uint right = left + 1u;
+        float ls = max(lightNodeFloat(nodesBase, left, 3u), 0.0) * lightNodeDist2(nodesBase, right, point);
+        float rs = max(lightNodeFloat(nodesBase, right, 3u), 0.0) * lightNodeDist2(nodesBase, left, point);
+        float sum = ls + rs;
+        if (!(sum > 0.0)) return LIGHT_NO_EMITTER;
+        float pLeft = clamp(ls / sum, 1.0e-5, 1.0 - 1.0e-5);
+        if (value < pLeft) {
+            pdf *= pLeft;
+            value /= pLeft;
+            node = left;
+        } else {
+            pdf *= (1.0 - pLeft);
+            value = (value - pLeft) / (1.0 - pLeft);
+            node = right;
+        }
+    }
+    return LIGHT_NO_EMITTER;
+}
+
+vec3 sampleLocalLights(vec3 scenePos, vec3 viewDir, float seed) {
+    uint emitterCount = lightData.values[0];
+    uint sectionCount = lightData.values[1];
+    if (emitterCount == 0u || sectionCount == 0u) return vec3(0.0);
+
+    vec3 accum = vec3(0.0);
+    const int SAMPLES = 2;
+    for (int s = 0; s < SAMPLES; s++) {
+        float u = fract(seed + float(s) * 0.61803398);
+        float pdf = 1.0;
+        uint secIdx = walkLightTree(LIGHT_HEADER_WORDS, lightData.values[2], scenePos, u, pdf);
+        if (secIdx == LIGHT_NO_EMITTER || secIdx >= sectionCount) continue;
+        uint sm = lightData.values[4] + secIdx * 16u;
+        vec3 sOffset = vec3(
+            uintBitsToFloat(lightData.values[sm + 8u]),
+            uintBitsToFloat(lightData.values[sm + 9u]),
+            uintBitsToFloat(lightData.values[sm + 10u]));
+        uint localBase = lightData.values[sm + 7u];
+        uint localNodeCount = lightData.values[localBase];
+        uint localEmitter = walkLightTree(localBase + 4u, localBase + 4u + localNodeCount * 8u,
+            scenePos - sOffset, u, pdf);
+        if (localEmitter == LIGHT_NO_EMITTER || localEmitter >= lightData.values[sm + 11u]) continue;
+
+        uint eb = lightData.values[sm + 12u] + localEmitter * LIGHT_EMITTER_WORDS;
+        vec3 p0 = vec3(uintBitsToFloat(lightData.values[eb + 0u]),
+                       uintBitsToFloat(lightData.values[eb + 1u]),
+                       uintBitsToFloat(lightData.values[eb + 2u])) + sOffset;
+        vec3 e1 = vec3(uintBitsToFloat(lightData.values[eb + 4u]),
+                       uintBitsToFloat(lightData.values[eb + 5u]),
+                       uintBitsToFloat(lightData.values[eb + 6u]));
+        vec3 e2 = vec3(uintBitsToFloat(lightData.values[eb + 8u]),
+                       uintBitsToFloat(lightData.values[eb + 9u]),
+                       uintBitsToFloat(lightData.values[eb + 10u]));
+        vec3 emission = vec3(uintBitsToFloat(lightData.values[eb + 12u]),
+                             uintBitsToFloat(lightData.values[eb + 13u]),
+                             uintBitsToFloat(lightData.values[eb + 14u]));
+        float area = max(uintBitsToFloat(lightData.values[eb + 3u]), 0.01);
+        vec3 lightPos = p0 + (e1 + e2) * 0.3333;
+        vec3 toLight = lightPos - scenePos;
+        float dist2 = dot(toLight, toLight);
+        if (dist2 > 48.0 * 48.0) continue;
+        vec3 lightDir = toLight * inversesqrt(max(dist2, 1.0e-4));
+        float phase = phaseHG(dot(viewDir, lightDir), 0.35);
+        // Smooth distance falloff clamped at 1.25 m radius to prevent fireflies in froxels.
+        float atten = area / (dist2 + 1.5);
+        vec3 contrib = emission * atten * phase / max(pdf * float(SAMPLES), 1.0e-5);
+        accum += min(contrib, vec3(3.0));
+    }
+    return accum;
+}
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 dim = imageSize(froxelOut);
+    if (any(greaterThanEqual(coord, dim))) {
+        return;
+    }
+
+    float nearZ = max(ubo.currUpNearFar.w, 0.1);
+    float farZ = max(ubo.prevPosFar.w, 16.0);
+    float frame = ubo.sceneOriginFrame.w;
+    float jitter = hash13(vec3(coord) + vec3(mod(frame, 64.0) * 1.618));
+
+    vec2 uv = (vec2(coord.xy) + vec2(0.5)) / vec2(dim.xy);
+    float sliceNorm = (float(coord.z) + 0.5 + (jitter - 0.5) * 0.5) / float(dim.z);
+    float viewZ = sliceToDepth(clamp(sliceNorm, 0.0, 1.0), nearZ, farZ);
+
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec3 ray = ubo.currForwardTanX.xyz
+        + ubo.currRightTanY.xyz * (ndc.x * ubo.currForwardTanX.w)
+        + ubo.currUpNearFar.xyz * (ndc.y * ubo.currRightTanY.w);
+    vec3 viewDir = normalize(ray);
+    float rayLen = viewZ / max(dot(viewDir, ubo.currForwardTanX.xyz), 1.0e-3);
+    vec3 worldPos = ubo.currPosTime.xyz + viewDir * rayLen;
+
+    float rainMist = max(ubo.weatherMist.x, 0.0);
+    float heightFalloff = max(ubo.weatherMist.y, 1.0 / 500.0);
+    float sunAtten = clamp(ubo.weatherMist.z, 0.05, 1.0);
+    float flash = max(ubo.weatherMist.w, 0.0);
+    float daylight = saturate(ubo.sunDirDaylight.w);
+    float thunder = saturate(ubo.weatherState.y);
+    float cloudMidY = ubo.weatherState.w;
+
+    // Gentle clear-air base mist + weather-driven humid rain/storm mist.
+    float hAboveSea = max(worldPos.y - 63.0, 0.0);
+    float baseDensity = 0.00018 * exp(-hAboveSea * (1.0 / 180.0));
+    float weatherDensity = rainMist * exp(-hAboveSea * heightFalloff);
+    float sigmaT = baseDensity + weatherDensity;
+
+    vec3 sunDir = normalize(ubo.sunDirDaylight.xyz);
+    // Sample cloud shadow map at froxel world position.
+    float cloudShadow = 1.0;
+    if (sunDir.y > 0.02) {
+        float dh = cloudMidY - worldPos.y;
+        vec2 sOff = (worldPos.xz - ubo.currPosTime.xz) + (sunDir.xz / max(sunDir.y, 0.12)) * dh;
+        vec2 sUv = sOff / (2.0 * SHADOW_EXTENT) + 0.5;
+        if (all(greaterThanEqual(sUv, vec2(0.01))) && all(lessThanEqual(sUv, vec2(0.99)))) {
+            cloudShadow = textureLod(cloudShadowMap, sUv, 0.0).r;
+        }
+    }
+
+    float sunPhase = phaseHG(dot(viewDir, sunDir), 0.58);
+    vec3 sunScatter = vec3(1.0, 0.94, 0.86) * (sunPhase * daylight * sunAtten * cloudShadow * 1.15);
+    vec3 skyAmbient = mix(vec3(0.012, 0.018, 0.030), vec3(0.32, 0.36, 0.42), daylight)
+        * mix(1.0, 0.62, thunder)
+        + vec3(0.45, 0.55, 0.72) * flash;
+    vec3 localLightScatter = sampleLocalLights(worldPos - ubo.sceneOriginFrame.xyz, viewDir, jitter) * 0.42;
+    if (ubo.flashPosIntensity.w > 1.0e-4) {
+        vec3 toFroxel = worldPos - ubo.flashPosIntensity.xyz;
+        float fDist = length(toFroxel);
+        float maxRange = max(ubo.flashColCosOuter.w, 8.0);
+        if (fDist > 0.45 && fDist < maxRange) {
+            vec3 fDir = toFroxel / fDist;
+            float cosAng = dot(fDir, normalize(ubo.flashDirCosInner.xyz));
+            vec2 cones = unpackUnorm2x16(floatBitsToUint(ubo.flashDirCosInner.w));
+            float cosInner = cones.x;
+            float cosOuter = cones.y;
+            if (cosAng > cosOuter) {
+                float spill = smoothstep(cosOuter, mix(cosOuter, cosInner, 0.55), cosAng);
+                float hotspot = smoothstep(mix(cosOuter, cosInner, 0.42), cosInner, cosAng);
+                float cone = spill * 0.28 + hotspot * hotspot * 0.72;
+                float nearFade = smoothstep(0.45, 1.8, fDist);
+                float farFade = max(1.0 - fDist / maxRange, 0.0);
+                float invSq = 1.0 / (fDist * fDist + 1.2);
+                float phase = phaseHG(dot(viewDir, fDir), 0.35);
+                localLightScatter += ubo.flashColCosOuter.rgb
+                    * (ubo.flashPosIntensity.w * cone * nearFade * farFade * farFade * invSq * phase * 2.4);
+            }
+        }
+    }
+
+    vec3 scattering = (sunScatter + skyAmbient + localLightScatter) * sigmaT;
+    vec4 current = vec4(max(scattering, vec3(0.0)), sigmaT);
+
+    // Temporal reprojection into previous frame's 3D froxel grid.
+    vec4 result = current;
+    if (ubo.prevUpHistory.w > 0.5) {
+        vec3 prevRel = worldPos - ubo.prevPosFar.xyz;
+        float prevZ = dot(prevRel, ubo.prevForwardTanX.xyz);
+        if (prevZ > nearZ && prevZ < farZ) {
+            vec2 prevNdc = vec2(
+                dot(prevRel, ubo.prevRightTanY.xyz) / (prevZ * ubo.prevForwardTanX.w),
+                dot(prevRel, ubo.prevUpHistory.xyz) / (prevZ * ubo.prevRightTanY.w));
+            vec3 prevUvw = vec3(prevNdc * 0.5 + 0.5, depthToSlice(prevZ, nearZ, farZ));
+            if (all(greaterThanEqual(prevUvw, vec3(0.005))) && all(lessThanEqual(prevUvw, vec3(0.995)))) {
+                vec4 hist = textureLod(froxelHistory, prevUvw, 0.0);
+                float moveSpeed = length(ubo.currPosTime.xyz - ubo.prevPosFar.xyz);
+                float alpha = mix(0.14, 0.36, saturate(moveSpeed * 0.25));
+                result = mix(hist, current, alpha);
+            }
+        }
+    }
+
+    imageStore(froxelOut, coord, max(result, vec4(0.0)));
+}

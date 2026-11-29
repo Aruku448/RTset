@@ -128,13 +128,23 @@ public final class RayTracingTerrainProxyStore implements AutoCloseable {
                         throw new IllegalArgumentException("mesh has non-finite material data");
                     }
                 }
-                // Match the RT terrain ABI: opaque/cutout, non-emissive, no absorption, and air IOR.
-                if (materials[offset + 3] < 0.999F
-                        || materials[offset + 22] > EPSILON
-                        || Math.abs(materials[offset + 24]) > EPSILON
-                        || Math.abs(materials[offset + 25]) > EPSILON
-                        || Math.abs(materials[offset + 26]) > EPSILON
-                        || Math.abs(materials[offset + 27] - 1.0F) > 1.0e-4F) {
+                // Match the RT terrain ABI: non-emissive opaque/cutout terrain, or dielectric LOD water.
+                if (materials[offset + 22] > EPSILON) {
+                    throw new IllegalArgumentException("proxy mesh is not opaque");
+                }
+                boolean isOpaque = materials[offset + 3] >= 0.999F
+                        && Math.abs(materials[offset + 24]) <= EPSILON
+                        && Math.abs(materials[offset + 25]) <= EPSILON
+                        && Math.abs(materials[offset + 26]) <= EPSILON
+                        && Math.abs(materials[offset + 27] - 1.0F) <= 1.0e-4F;
+                boolean isWaterDielectric = materials[offset + 3] > 0.0F
+                        && materials[offset + 3] <= 1.0F
+                        && materials[offset + 23] > 1.0F
+                        && materials[offset + 24] >= -EPSILON && materials[offset + 24] <= 1.0F
+                        && materials[offset + 25] >= -EPSILON && materials[offset + 25] <= 1.0F
+                        && materials[offset + 26] >= -EPSILON && materials[offset + 26] <= 1.0F
+                        && materials[offset + 27] >= 1.30F && materials[offset + 27] <= 1.36F;
+                if (!isOpaque && !isWaterDielectric) {
                     throw new IllegalArgumentException("proxy mesh is not opaque");
                 }
             }
