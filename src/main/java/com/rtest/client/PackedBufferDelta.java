@@ -10,7 +10,72 @@ import java.util.function.BiConsumer;
 final class PackedBufferDelta {
     record Range(int offset, int length) { }
 
+    static final int NATIVE_DIFF_WORDS_THRESHOLD = 1024;
+    private static volatile NativeSceneBridge nativeBridge;
+
     private PackedBufferDelta() { }
+
+    static void setNativeBridge(NativeSceneBridge bridge) {
+        nativeBridge = bridge;
+    }
+
+    /** Word-slice delta scanner with configurable gap merging (word indices: offset = start, length = end - start). */
+    static List<Range> diffWords(int[] previous, int[] current, int length, int maxGapWords) {
+        if (length < 0 || length > current.length || (previous != null && length > previous.length) || maxGapWords < 0) {
+            throw new IllegalArgumentException("Invalid word delta layout");
+        }
+        if (length == 0) return List.of();
+        if (previous == null) return List.of(new Range(0, length));
+        NativeSceneBridge bridge = nativeBridge;
+        if (bridge != null && !bridge.isClosed() && length >= NATIVE_DIFF_WORDS_THRESHOLD) {
+            return diffWordsNative(bridge, previous, current, length, maxGapWords);
+        }
+        List<Range> ranges = null;
+        int i = 0;
+        while (i < length) {
+            int mismatch = Arrays.mismatch(previous, i, length, current, i, length);
+            if (mismatch < 0) break;
+            int start = i + mismatch;
+            int end = start + 1;
+            i = end;
+            while (true) {
+                while (i < length && previous[i] != current[i]) {
+                    i++;
+                    end = i;
+                }
+                if (i >= length || maxGapWords == 0) break;
+                int limit = Math.min(length, i + maxGapWords);
+                int j = i;
+                while (j < limit && previous[j] == current[j]) j++;
+                if (j < length && previous[j] != current[j]) {
+                    i = j + 1;
+                    end = i;
+                } else {
+                    i = j;
+                    break;
+                }
+            }
+            if (ranges == null) ranges = new ArrayList<>();
+            ranges.add(new Range(start, end - start));
+        }
+        return ranges == null ? List.of() : ranges;
+    }
+
+    static List<Range> diffWordsNative(
+        NativeSceneBridge bridge,
+        int[] previous,
+        int[] current,
+        int length,
+        int maxGapWords
+    ) {
+        int[] flat = bridge.diffWords(previous, current, length, maxGapWords);
+        if (flat.length == 0) return List.of();
+        List<Range> ranges = new ArrayList<>(flat.length / 2);
+        for (int i = 0; i < flat.length; i += 2) {
+            ranges.add(new Range(flat[i], flat[i + 1] - flat[i]));
+        }
+        return ranges;
+    }
 
     static List<Range> ranges(byte[] previous, byte[] current, int length, int stride, boolean force) {
         if (stride <= 0 || length < 0 || length > current.length || length % stride != 0

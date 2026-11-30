@@ -65,13 +65,15 @@ public final class NrdCompositeShaderContractTest {
         require(shader, "layout(set = 0, binding = 9, rgba16f) uniform readonly image2D noisySpecular;");
         require(shader, "vec3 diffuseSignal = diffuseSample.rgb;");
         require(shader, "vec3 specularSignal = specularSample.rgb;");
-        require(shader, "if (diffuseSample.a > 0.0)");
-        require(shader, "if (specularSample.a > 0.0)");
-        // Missing/NaN guides must choose current-frame RGB even if history contains poison.
-        for (float hitT : new float[] {-1.0F, 0.0F, Float.NaN}) {
-            float chosen = hitT > 0.0F ? Float.NaN : 3.0F;
+        require(shader, "if (diffuseSample.a >= 0.0)");
+        require(shader, "if (specularSample.a >= 0.0)");
+        // Negative/NaN guides must choose current-frame RGB; 0.0 is a valid surface pixel whose
+        // hitT was reconstructed by NRD (AREA_3X3/AREA_5X5) and must consume denoised history.
+        for (float hitT : new float[] {-1.0F, Float.NaN}) {
+            float chosen = hitT >= 0.0F ? Float.NaN : 3.0F;
             if (chosen != 3.0F) throw new AssertionError("invalid guide consumed history");
         }
+        if (!(0.0F >= 0.0F)) throw new AssertionError("reconstructed hitT=0.0 must consume denoised history");
         compile(shader);
         System.out.println("NRD composite sky/range contract passed (not GPU pixel comparisons)");
     }

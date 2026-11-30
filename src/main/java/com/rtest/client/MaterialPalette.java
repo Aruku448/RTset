@@ -21,9 +21,26 @@ final class MaterialPalette {
     private final Map<PaletteKey, Integer> indexByKey = new HashMap<>(1024);
     private int[] entries = new int[1024 * PALETTE_FLOATS_PER_ENTRY];
     private int count;
+    private volatile NativeSceneBridge nativeBridge;
 
     static MaterialPalette global() {
         return GLOBAL;
+    }
+
+    /**
+     * Attaches a native Rust palette store when no Java entries have been interned yet.
+     * Pass {@code null} to detach. Returns {@code false} if Java entries already exist.
+     */
+    synchronized boolean attachNativeBridge(NativeSceneBridge bridge) {
+        if (bridge == null) {
+            this.nativeBridge = null;
+            return true;
+        }
+        if (this.count != 0) {
+            return false;
+        }
+        this.nativeBridge = bridge;
+        return true;
     }
 
     static int packUnorm4x8(float r, float g, float b, float a) {
@@ -54,6 +71,10 @@ final class MaterialPalette {
         if (materialData.length % RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TRIANGLE != 0) {
             throw new IllegalArgumentException("Invalid material data length: " + materialData.length);
         }
+        NativeSceneBridge bridge = this.nativeBridge;
+        if (bridge != null && !bridge.isClosed()) {
+            return bridge.packSectionMaterials(materialData, false);
+        }
         int triangles = materialData.length / RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TRIANGLE;
         int[] packed = new int[triangles * GPU_INTS_PER_TRIANGLE];
         packTriangles(materialData, 0, triangles, packed, 0);
@@ -66,6 +87,10 @@ final class MaterialPalette {
         final int stride = RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TRIANGLE;
         if (materialData.length % stride != 0) {
             throw new IllegalArgumentException("Invalid material data length: " + materialData.length);
+        }
+        NativeSceneBridge bridge = this.nativeBridge;
+        if (bridge != null && !bridge.isClosed()) {
+            return bridge.packSectionMaterials(materialData, true);
         }
         int triangles = materialData.length / stride;
         for (int t = 0; t < triangles; t++) {
@@ -112,6 +137,16 @@ final class MaterialPalette {
 
     void packTriangles(float[] src, int srcFloatOffset, int triangleCount, int[] dst, int dstIntOffset) {
         final int stride = RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TRIANGLE;
+        NativeSceneBridge bridge = this.nativeBridge;
+        if (bridge != null && !bridge.isClosed()) {
+            if (triangleCount <= 0) return;
+            float[] slice = (srcFloatOffset == 0 && src.length == triangleCount * stride)
+                ? src
+                : Arrays.copyOfRange(src, srcFloatOffset, srcFloatOffset + triangleCount * stride);
+            int[] packed = bridge.packSectionMaterials(slice, false);
+            System.arraycopy(packed, 0, dst, dstIntOffset, packed.length);
+            return;
+        }
         int lastHash = 0;
         int lastIdx = -1;
         boolean hasLast = false;
@@ -172,10 +207,19 @@ final class MaterialPalette {
     }
 
     synchronized int entryCount() {
+        NativeSceneBridge bridge = this.nativeBridge;
+        if (bridge != null && !bridge.isClosed()) {
+            return bridge.paletteCount();
+        }
         return count;
     }
 
     synchronized void copyRange(int startEntry, int endEntry, IntBuffer dst) {
+        NativeSceneBridge bridge = this.nativeBridge;
+        if (bridge != null && !bridge.isClosed()) {
+            bridge.copyPaletteRange(startEntry, endEntry, dst);
+            return;
+        }
         if (startEntry < 0 || endEntry < startEntry || endEntry > count) {
             throw new IllegalArgumentException("Invalid palette range: " + startEntry + ".." + endEntry);
         }

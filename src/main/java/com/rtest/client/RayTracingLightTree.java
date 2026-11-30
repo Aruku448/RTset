@@ -16,27 +16,171 @@ final class RayTracingLightTree {
     private static final int MATERIAL_TINT_OFFSET = 0;
     private static final int MATERIAL_NORMAL_OFFSET = 4;
     private static final int MATERIAL_TEXTURE_KIND_OFFSET = 15;
-    private static final int HEADER_WORDS = 8;
-    private static final int NODE_WORDS = 8;
+    static final int HEADER_WORDS = 8;
+    static final int NODE_WORDS = 8;
     private static final int EMITTER_WORDS = 16;
-    private static final int SECTION_META_WORDS = 16;
+    static final int SECTION_META_WORDS = 16;
     private static final int LOCAL_HEADER_WORDS = 4;
     private static final int LEAF_FLAG = Integer.MIN_VALUE;
-    private static final float MIN_SOFTENING_DISTANCE_SQUARED = 0.25F;
+    static final int FULL_SPHERE_CONE = 0xFF000000;
+    private static final float TWO_SIDED_EMITTER_AREA_THRESHOLD = 0.08F;
     private static final float REFERENCE_EMITTER_AREA = 0.5F;
     private static final int SECTION_EMITTER_STRIDE = 15;
     private static final int[] LIGHT_MATERIAL_INPUTS = {0, 1, 2, 4, 5, 6, 15, 22};
+    static final int NATIVE_EMITTER_THRESHOLD = 64;
+    private static volatile NativeSceneBridge nativeBridge;
 
     private RayTracingLightTree() {
     }
 
+    static void setNativeBridge(NativeSceneBridge bridge) {
+        nativeBridge = bridge;
+    }
+
+    static NativeSceneBridge nativeBridge() {
+        return nativeBridge;
+    }
+
+    /**
+     * Packed 32-bit Emitter Bounding Cone (Conty & Kulla 2018):
+     * bits 0..11: octahedral axis X in [0, 4095],
+     * bits 12..23: octahedral axis Y in [0, 4095],
+     * bits 24..31: half-angle thetaO in [0, pi] quantized in [0, 255] (ceil; 255 = full sphere).
+     */
+    static int packCone(float nx, float ny, float nz, float thetaO) {
+        if (!Float.isFinite(thetaO) || thetaO >= (float)Math.PI) {
+            return FULL_SPHERE_CONE;
+        }
+        int qt = (int)Math.ceil(Math.min(Math.max(thetaO, 0.0F) / (float)Math.PI, 1.0F) * 255.0F);
+        if (qt >= 255) {
+            return FULL_SPHERE_CONE;
+        }
+        float l1 = Math.abs(nx) + Math.abs(ny) + Math.abs(nz);
+        if (!(l1 > 1.0E-8F) || !Float.isFinite(l1)) {
+            return FULL_SPHERE_CONE;
+        }
+        float px = nx / l1;
+        float py = ny / l1;
+        if (nz < 0.0F) {
+            float tx = (1.0F - Math.abs(py)) * (px >= 0.0F ? 1.0F : -1.0F);
+            float ty = (1.0F - Math.abs(px)) * (py >= 0.0F ? 1.0F : -1.0F);
+            px = tx;
+            py = ty;
+        }
+        int qx = (int)Math.floor(Math.clamp(px * 0.5F + 0.5F, 0.0F, 1.0F) * 4095.0F + 0.5F);
+        int qy = (int)Math.floor(Math.clamp(py * 0.5F + 0.5F, 0.0F, 1.0F) * 4095.0F + 0.5F);
+        return Math.min(qx, 4095) | (Math.min(qy, 4095) << 12) | (qt << 24);
+    }
+
+    /** Decodes a packed 32-bit cone into {@code [axisX, axisY, axisZ, thetaO]}. */
+    static float[] unpackCone(int packed) {
+        int qt = (packed >>> 24) & 0xFF;
+        if (qt >= 255) {
+            return new float[]{0.0F, 1.0F, 0.0F, (float)Math.PI};
+        }
+        float thetaO = qt * ((float)Math.PI / 255.0F);
+        float qx = packed & 0xFFF;
+        float qy = (packed >>> 12) & 0xFFF;
+        float px = (qx / 4095.0F) * 2.0F - 1.0F;
+        float py = (qy / 4095.0F) * 2.0F - 1.0F;
+        float pz = 1.0F - Math.abs(px) - Math.abs(py);
+        if (pz < 0.0F) {
+            float tx = (1.0F - Math.abs(py)) * (px >= 0.0F ? 1.0F : -1.0F);
+            float ty = (1.0F - Math.abs(px)) * (py >= 0.0F ? 1.0F : -1.0F);
+            px = tx;
+            py = ty;
+        }
+        float len = (float)Math.sqrt(px * px + py * py + pz * pz);
+        if (len > 1.0E-8F) {
+            return new float[]{px / len, py / len, pz / len, thetaO};
+        }
+        return new float[]{0.0F, 1.0F, 0.0F, (float)Math.PI};
+    }
+
+    /** Conty & Kulla (2018) bounding cone union of two packed cones. */
+    static int mergeCones(int packedA, int packedB) {
+        int qtA = (packedA >>> 24) & 0xFF;
+        int qtB = (packedB >>> 24) & 0xFF;
+        if (qtA >= 255 || qtB >= 255) {
+            return FULL_SPHERE_CONE;
+        }
+        if (packedA == packedB) {
+            return packedA;
+        }
+        int pa = qtA >= qtB ? packedA : packedB;
+        int pb = qtA >= qtB ? packedB : packedA;
+        float[] a = unpackCone(pa);
+        float[] b = unpackCone(pb);
+        float thetaA = a[3];
+        float thetaB = b[3];
+        float cosD = Math.clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1.0F, 1.0F);
+        float thetaD = (float)Math.acos(cosD);
+        if (Math.min(thetaD + thetaB, (float)Math.PI) <= thetaA) {
+            return pa;
+        }
+        float thetaO = (thetaA + thetaD + thetaB) * 0.5F;
+        if (thetaO >= (float)Math.PI) {
+            return FULL_SPHERE_CONE;
+        }
+        float thetaR = thetaO - thetaA;
+        float ox = b[0] - a[0] * cosD;
+        float oy = b[1] - a[1] * cosD;
+        float oz = b[2] - a[2] * cosD;
+        float olen = (float)Math.sqrt(ox * ox + oy * oy + oz * oz);
+        float ux, uy, uz;
+        if (olen > 1.0E-6F) {
+            ux = ox / olen;
+            uy = oy / olen;
+            uz = oz / olen;
+        } else {
+            float px = Math.abs(a[0]) < 0.9F ? 1.0F : 0.0F;
+            float py = Math.abs(a[0]) < 0.9F ? 0.0F : 1.0F;
+            float pz = 0.0F;
+            float cx = a[1] * pz - a[2] * py;
+            float cy = a[2] * px - a[0] * pz;
+            float cz = a[0] * py - a[1] * px;
+            float clen = (float)Math.sqrt(cx * cx + cy * cy + cz * cz);
+            if (!(clen > 1.0E-8F)) {
+                return FULL_SPHERE_CONE;
+            }
+            ux = cx / clen;
+            uy = cy / clen;
+            uz = cz / clen;
+        }
+        float cr = (float)Math.cos(thetaR);
+        float sr = (float)Math.sin(thetaR);
+        float mx = a[0] * cr + ux * sr;
+        float my = a[1] * cr + uy * sr;
+        float mz = a[2] * cr + uz * sr;
+        float mlen = (float)Math.sqrt(mx * mx + my * my + mz * mz);
+        if (!(mlen > 1.0E-8F)) {
+            return FULL_SPHERE_CONE;
+        }
+        return packCone(mx / mlen, my / mlen, mz / mlen, thetaO);
+    }
+
+    static int sectionConesOffset(int[] words) {
+        return words[7] + words[1];
+    }
+
+    static int sectionBdaOffset(int[] words) {
+        return words[7] + words[1] * 2;
+    }
+
+    static void setSectionLocalBda(int[] words, int packedSectionIdx, long bda) {
+        int off = sectionBdaOffset(words) + packedSectionIdx * 2;
+        words[off] = (int)bda;
+        words[off + 1] = (int)(bda >>> 32);
+    }
+
     /** Immutable per-section emitter traits and pre-built local subtree built once per section. */
     static final class SectionEmitters {
-        static final SectionEmitters EMPTY = new SectionEmitters(0, new int[0], 0F, 0F, 0F, 0F, 0F, 0F, 0F);
+        static final SectionEmitters EMPTY = new SectionEmitters(0, new int[0], 0F, 0F, 0F, 0F, 0F, 0F, 0F, FULL_SPHERE_CONE);
 
         final int count;
         final int[] localWords;
         final float minX, minY, minZ, maxX, maxY, maxZ, totalPower;
+        final int packedCone;
 
         private SectionEmitters(
             int count,
@@ -47,7 +191,8 @@ final class RayTracingLightTree {
             float maxX,
             float maxY,
             float maxZ,
-            float totalPower
+            float totalPower,
+            int packedCone
         ) {
             this.count = count;
             this.localWords = localWords;
@@ -58,11 +203,16 @@ final class RayTracingLightTree {
             this.maxY = maxY;
             this.maxZ = maxZ;
             this.totalPower = totalPower;
+            this.packedCone = packedCone;
         }
     }
 
     static SectionEmitters extractSectionEmitters(float[] vertices, float[] materialData, int[] emissiveTriangles) {
         if (emissiveTriangles.length == 0) return SectionEmitters.EMPTY;
+        NativeSceneBridge bridge = nativeBridge;
+        if (bridge != null && !bridge.isClosed() && emissiveTriangles.length >= NATIVE_EMITTER_THRESHOLD) {
+            return extractSectionEmittersNative(bridge, vertices, materialData, emissiveTriangles);
+        }
         int maxCount = Math.min(emissiveTriangles.length, 65535);
         int[] localTriangles = new int[maxCount];
         float[] floats = new float[maxCount * SECTION_EMITTER_STRIDE];
@@ -85,7 +235,11 @@ final class RayTracingLightTree {
             if (!(twiceArea > 1.0E-8F) || !Float.isFinite(twiceArea)) continue;
             float area = twiceArea * 0.5F;
             float inverse = 1.0F / twiceArea;
-            float emitterEmission = emission * REFERENCE_EMITTER_AREA / area;
+            // Bounded sub-linear small-emitter compensation: full block faces (area >= 0.5) stay
+            // at 1.0x without overflowing, while small models (torches/lanterns) get up to 4.0x
+            // instead of an unbounded 1/area spike that breaks energy conservation.
+            float areaScale = Math.clamp((float)Math.sqrt(REFERENCE_EMITTER_AREA / area), 1.0F, 4.0F);
+            float emitterEmission = emission * areaScale;
             float power = area * (float)Math.PI * emitterEmission * emitterImportance(materialData, materialOffset);
             if (!(power > 0.0F) || !Float.isFinite(power)) continue;
             float emitterNormalX = materialData[materialOffset + MATERIAL_NORMAL_OFFSET];
@@ -113,6 +267,29 @@ final class RayTracingLightTree {
         }
         if (count == 0) return SectionEmitters.EMPTY;
         return buildLocalSubtree(count, localTriangles, floats);
+    }
+
+    static SectionEmitters extractSectionEmittersNative(
+        NativeSceneBridge bridge,
+        float[] vertices,
+        float[] materialData,
+        int[] emissiveTriangles
+    ) {
+        if (emissiveTriangles.length == 0) return SectionEmitters.EMPTY;
+        NativeSceneBridge.NativeSectionEmitters res = bridge.extractSectionEmitters(
+            vertices, materialData, emissiveTriangles);
+        if (res.count() == 0) return SectionEmitters.EMPTY;
+        return new SectionEmitters(
+            res.count(),
+            res.localWords(),
+            res.minX(),
+            res.minY(),
+            res.minZ(),
+            res.maxX(),
+            res.maxY(),
+            res.maxZ(),
+            res.totalPower(),
+            res.packedCone());
     }
 
     /** Rebuilds one local light subtree by merging child subtrees without unpacking 28-float material arrays. */
@@ -212,7 +389,7 @@ final class RayTracingLightTree {
 
         int[] packedBySource = new int[k];
         packLocalLeaves(floats, localTriangles, order, k, 0, 0, words, localEmittersOff, packedBySource);
-        reduceHeapRange(words, localNodesOff, localForwardOff, localReverseOff, localEmittersOff, localLeafOff, k, false);
+        reduceHeapRange(words, localNodesOff, localForwardOff, localReverseOff, localEmittersOff, localLeafOff, -1, k, false);
 
         // localTriangles is extracted in ascending triangle order (emissiveTriangles is ascending).
         for (int i = 0; i < k; i++) {
@@ -228,7 +405,8 @@ final class RayTracingLightTree {
             Float.intBitsToFloat(words[localNodesOff + 4]),
             Float.intBitsToFloat(words[localNodesOff + 5]),
             Float.intBitsToFloat(words[localNodesOff + 6]),
-            Float.intBitsToFloat(words[localNodesOff + 3])
+            Float.intBitsToFloat(words[localNodesOff + 3]),
+            words[localNodesOff + 7]
         );
     }
 
@@ -271,14 +449,25 @@ final class RayTracingLightTree {
         double originX, double originY, double originZ,
         RayTracingMaterialBuffer.Layout materialLayout
     ) {
+        return buildOrReuse(previous, sections, originX, originY, originZ, materialLayout, false);
+    }
+
+    static Data buildOrReuse(
+        RayTracingScene.SceneGeometry previous,
+        List<RayTracingScene.SceneGeometry.SectionGeometry> sections,
+        double originX, double originY, double originZ,
+        RayTracingMaterialBuffer.Layout materialLayout,
+        boolean topLevelOnly
+    ) {
         boolean gpuRequested = RayTracingClientConfig.SPEC.isLoaded()
             && RayTracingClientConfig.INSTANCE.gpuLightTreeEnabled.get();
         if (previous != null
+                && previous.lightTree.topLevelOnly() == topLevelOnly
                 && previous.lightTree.gpuBuild() == (gpuRequested && previous.lightTree.words()[1] >= 1024)
                 && sameLightInputs(previous, sections, originX, originY, originZ, materialLayout)) {
             return previous.lightTree;
         }
-        return build(sections, originX, originY, originZ, materialLayout, gpuRequested);
+        return buildInternal(sections, originX, originY, originZ, materialLayout, gpuRequested, topLevelOnly);
     }
 
     static boolean sameLightInputs(
@@ -294,14 +483,17 @@ final class RayTracingLightTree {
         }
         int oldIndex = 0;
         int emittingCount = 0;
-        for (RayTracingScene.SceneGeometry.SectionGeometry next : sections) {
+        for (int newIndex = 0; newIndex < sections.size(); newIndex++) {
+            RayTracingScene.SceneGeometry.SectionGeometry next = sections.get(newIndex);
             if (next.emissiveTriangles.length == 0) continue;
             emittingCount++;
             while (oldIndex < previous.sections.size()
                     && previous.sections.get(oldIndex).emissiveTriangles.length == 0) oldIndex++;
             if (oldIndex == previous.sections.size()) return false;
+            int matchedOldIndex = oldIndex;
             RayTracingScene.SceneGeometry.SectionGeometry old = previous.sections.get(oldIndex++);
-            if (previous.materialLayout.baseTriangle(old) != layout.baseTriangle(next)
+            if (matchedOldIndex != newIndex
+                    || previous.materialLayout.baseTriangle(old) != layout.baseTriangle(next)
                     || old.triangleCount() != next.triangleCount()) return false;
             if (old == next) continue;
             if (old.originX != next.originX || old.originY != next.originY || old.originZ != next.originZ
@@ -358,6 +550,30 @@ final class RayTracingLightTree {
         RayTracingMaterialBuffer.Layout materialLayout,
         boolean gpu
     ) {
+        return buildInternal(sections, originX, originY, originZ, materialLayout, gpu, false);
+    }
+
+    /**
+     * Builds ONLY the top-level light tree words (without copying per-section {@code localWords} inline).
+     * Callers can iterate {@link Data#packedSections()} and patch each section's {@code DEVICE_LOCAL}
+     * BDA via {@link Data#patchSectionBda(int, long)}.
+     */
+    static Data buildTopLevelOnly(
+        List<RayTracingScene.SceneGeometry.SectionGeometry> sections,
+        double originX, double originY, double originZ,
+        RayTracingMaterialBuffer.Layout materialLayout,
+        boolean gpu
+    ) {
+        return buildInternal(sections, originX, originY, originZ, materialLayout, gpu, true);
+    }
+
+    private static Data buildInternal(
+        List<RayTracingScene.SceneGeometry.SectionGeometry> sections,
+        double originX, double originY, double originZ,
+        RayTracingMaterialBuffer.Layout materialLayout,
+        boolean gpu,
+        boolean topLevelOnly
+    ) {
         int maxSections = sections.size();
         if (maxSections == 0) return Data.empty();
         RayTracingScene.SceneGeometry.SectionGeometry[] emitting = new RayTracingScene.SceneGeometry.SectionGeometry[maxSections];
@@ -365,10 +581,12 @@ final class RayTracingLightTree {
         float[] syArr = new float[maxSections];
         float[] szArr = new float[maxSections];
         int[] matBaseArr = new int[maxSections];
+        int[] sectionIdxArr = new int[maxSections];
         int sectionCount = 0;
         int totalEmitters = 0;
         int totalLocalWords = 0;
-        for (RayTracingScene.SceneGeometry.SectionGeometry section : sections) {
+        for (int secIdx = 0; secIdx < sections.size(); secIdx++) {
+            RayTracingScene.SceneGeometry.SectionGeometry section = sections.get(secIdx);
             SectionEmitters ce = section.cachedEmitters;
             if (ce.count == 0) continue;
             emitting[sectionCount] = section;
@@ -376,11 +594,20 @@ final class RayTracingLightTree {
             syArr[sectionCount] = (float)(section.originY - originY);
             szArr[sectionCount] = (float)(section.originZ - originZ);
             matBaseArr[sectionCount] = materialLayout.baseTriangle(section);
+            sectionIdxArr[sectionCount] = secIdx;
             totalEmitters += ce.count;
             totalLocalWords += ce.localWords.length;
             sectionCount++;
         }
         if (sectionCount == 0) return Data.empty();
+
+        boolean gpuBuild = gpu && sectionCount >= 1024;
+        NativeSceneBridge bridge = nativeBridge;
+        if (bridge != null && bridge.supportsTopLightTree()) {
+            return buildTopNative(
+                bridge, emitting, sxArr, syArr, szArr, matBaseArr, sectionIdxArr,
+                sectionCount, totalLocalWords, gpuBuild, topLevelOnly);
+        }
 
         float[] min = {Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY};
         float[] max = {Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY};
@@ -414,8 +641,10 @@ final class RayTracingLightTree {
         int sectionMetaOff = topReverseOff + topNodes;
         int sectionLookupOff = sectionMetaOff + sectionCount * SECTION_META_WORDS;
         int topLeafOff = sectionLookupOff + sectionCount * 2;
-        int localStart = topLeafOff + sectionCount;
-        int[] words = new int[localStart + totalLocalWords];
+        int sectionConesOff = topLeafOff + sectionCount;
+        int sectionBdaOff = sectionConesOff + sectionCount;
+        int localStart = sectionBdaOff + sectionCount * 2;
+        int[] words = new int[topLevelOnly ? localStart : localStart + totalLocalWords];
 
         words[0] = topNodes;
         words[1] = sectionCount;
@@ -427,11 +656,13 @@ final class RayTracingLightTree {
         words[7] = topLeafOff;
 
         int[] packedSectionBySource = new int[sectionCount];
+        SectionEmitters[] packedSections = new SectionEmitters[sectionCount];
         int[] cumulativeRef = {0};
         int[] localCursorRef = {localStart};
         packTopSections(
-            emitting, sxArr, syArr, szArr, matBaseArr, order, sectionCount,
-            0, 0, words, sectionMetaOff, packedSectionBySource, cumulativeRef, localCursorRef
+            emitting, sxArr, syArr, szArr, matBaseArr, sectionIdxArr, order, sectionCount,
+            0, 0, words, sectionMetaOff, sectionConesOff, packedSectionBySource, packedSections,
+            cumulativeRef, localCursorRef, topLevelOnly
         );
 
         // Sort sectionLookup pairs [materialBase, packedSectionIdx] by materialBase for binary search in CLOSEST_HIT.
@@ -446,35 +677,101 @@ final class RayTracingLightTree {
             words[sectionLookupOff + i * 2 + 1] = (int)lookupPairs[i];
         }
 
-        boolean gpuBuild = gpu && sectionCount >= 1024;
         if (!gpuBuild) {
-            reduceHeapRange(words, HEADER_WORDS, topForwardOff, topReverseOff, sectionMetaOff, topLeafOff, sectionCount, true);
+            reduceHeapRange(words, HEADER_WORDS, topForwardOff, topReverseOff, sectionMetaOff,
+                topLeafOff, sectionConesOff, sectionCount, true);
         }
-        return new Data(words, totalEmitters, gpuBuild);
+        return new Data(words, totalEmitters, gpuBuild, topLevelOnly, packedSections);
+    }
+
+    static Data buildTopNative(
+        NativeSceneBridge bridge,
+        RayTracingScene.SceneGeometry.SectionGeometry[] emitting,
+        float[] sxArr, float[] syArr, float[] szArr,
+        int[] matBaseArr, int[] sectionIdxArr,
+        int sectionCount, int totalLocalWords,
+        boolean gpuBuild, boolean topLevelOnly
+    ) {
+        float[] minX = new float[sectionCount];
+        float[] minY = new float[sectionCount];
+        float[] minZ = new float[sectionCount];
+        float[] maxX = new float[sectionCount];
+        float[] maxY = new float[sectionCount];
+        float[] maxZ = new float[sectionCount];
+        float[] totalPower = new float[sectionCount];
+        int[] packedCone = new int[sectionCount];
+        int[] emitterCount = new int[sectionCount];
+        int[] triCount = new int[sectionCount];
+        int[] localWordLen = new int[sectionCount];
+        for (int i = 0; i < sectionCount; i++) {
+            RayTracingScene.SceneGeometry.SectionGeometry sec = emitting[i];
+            SectionEmitters ce = sec.cachedEmitters;
+            minX[i] = ce.minX; minY[i] = ce.minY; minZ[i] = ce.minZ;
+            maxX[i] = ce.maxX; maxY[i] = ce.maxY; maxZ[i] = ce.maxZ;
+            totalPower[i] = ce.totalPower;
+            packedCone[i] = ce.packedCone;
+            emitterCount[i] = ce.count;
+            triCount[i] = sec.triangleCount();
+            localWordLen[i] = ce.localWords.length;
+        }
+        NativeSceneBridge.NativeTopLightTree res = bridge.buildTopLightTree(
+            minX, minY, minZ, maxX, maxY, maxZ, totalPower, packedCone,
+            sxArr, syArr, szArr, emitterCount, matBaseArr, triCount, sectionIdxArr, localWordLen,
+            sectionCount, gpuBuild, topLevelOnly);
+        int[] topWords = res.words();
+        int[] packedSrc = res.packedSrc();
+        SectionEmitters[] packedSections = new SectionEmitters[sectionCount];
+        int[] words;
+        if (topLevelOnly) {
+            words = topWords;
+            for (int packed = 0; packed < sectionCount; packed++) {
+                packedSections[packed] = emitting[packedSrc[packed]].cachedEmitters;
+            }
+        } else {
+            words = new int[topWords.length + totalLocalWords];
+            System.arraycopy(topWords, 0, words, 0, topWords.length);
+            int sectionMetaOff = words[4];
+            for (int packed = 0; packed < sectionCount; packed++) {
+                SectionEmitters ce = emitting[packedSrc[packed]].cachedEmitters;
+                packedSections[packed] = ce;
+                int localBase = words[sectionMetaOff + packed * SECTION_META_WORDS + 7];
+                System.arraycopy(ce.localWords, 0, words, localBase, ce.localWords.length);
+            }
+        }
+        return new Data(words, res.totalEmitters(), gpuBuild, topLevelOnly, packedSections);
     }
 
     private static int packTopSections(
         RayTracingScene.SceneGeometry.SectionGeometry[] emitting,
-        float[] sxArr, float[] syArr, float[] szArr, int[] matBaseArr,
+        float[] sxArr, float[] syArr, float[] szArr, int[] matBaseArr, int[] sectionIdxArr,
         int[] order, int sectionCount, int node, int rank,
-        int[] words, int sectionMetaOff, int[] packedBySource,
-        int[] cumulativeRef, int[] localCursorRef
+        int[] words, int sectionMetaOff, int sectionConesOff, int[] packedBySource,
+        SectionEmitters[] packedSections,
+        int[] cumulativeRef, int[] localCursorRef, boolean topLevelOnly
     ) {
         if (node < sectionCount - 1) {
-            rank = packTopSections(emitting, sxArr, syArr, szArr, matBaseArr, order, sectionCount,
-                2 * node + 1, rank, words, sectionMetaOff, packedBySource, cumulativeRef, localCursorRef);
-            return packTopSections(emitting, sxArr, syArr, szArr, matBaseArr, order, sectionCount,
-                2 * node + 2, rank, words, sectionMetaOff, packedBySource, cumulativeRef, localCursorRef);
+            rank = packTopSections(emitting, sxArr, syArr, szArr, matBaseArr, sectionIdxArr, order, sectionCount,
+                2 * node + 1, rank, words, sectionMetaOff, sectionConesOff, packedBySource, packedSections,
+                cumulativeRef, localCursorRef, topLevelOnly);
+            return packTopSections(emitting, sxArr, syArr, szArr, matBaseArr, sectionIdxArr, order, sectionCount,
+                2 * node + 2, rank, words, sectionMetaOff, sectionConesOff, packedBySource, packedSections,
+                cumulativeRef, localCursorRef, topLevelOnly);
         }
         int packed = node - (sectionCount - 1);
         int src = order[rank];
         packedBySource[src] = packed;
         RayTracingScene.SceneGeometry.SectionGeometry section = emitting[src];
         SectionEmitters ce = section.cachedEmitters;
+        packedSections[packed] = ce;
         float sx = sxArr[src], sy = syArr[src], sz = szArr[src];
-        int localBase = localCursorRef[0];
-        System.arraycopy(ce.localWords, 0, words, localBase, ce.localWords.length);
-        localCursorRef[0] = localBase + ce.localWords.length;
+        int localBase;
+        if (topLevelOnly) {
+            localBase = 0;
+        } else {
+            localBase = localCursorRef[0];
+            System.arraycopy(ce.localWords, 0, words, localBase, ce.localWords.length);
+            localCursorRef[0] = localBase + ce.localWords.length;
+        }
 
         int sm = sectionMetaOff + packed * SECTION_META_WORDS;
         words[sm] = Float.floatToRawIntBits(sx + ce.minX);
@@ -492,14 +789,15 @@ final class RayTracingLightTree {
         words[sm + 12] = matBaseArr[src];
         words[sm + 13] = section.triangleCount();
         words[sm + 14] = cumulativeRef[0];
-        words[sm + 15] = 0;
+        words[sm + 15] = sectionIdxArr[src];
+        words[sectionConesOff + packed] = ce.packedCone;
         cumulativeRef[0] += ce.count;
         return rank + 1;
     }
 
     private static void reduceHeapRange(
         int[] words, int nodesOff, int forwardOff, int reverseOff,
-        int leafDataOff, int leafNodesOff, int n, boolean topLevel
+        int leafDataOff, int leafNodesOff, int sectionConesOff, int n, boolean topLevel
     ) {
         int nodeCount = 2 * n - 1;
         for (int node = nodeCount - 1; node >= 0; node--) {
@@ -515,6 +813,7 @@ final class RayTracingLightTree {
                     words[b + 4] = words[e + 4];
                     words[b + 5] = words[e + 5];
                     words[b + 6] = words[e + 6];
+                    words[b + 7] = words[sectionConesOff + packed];
                 } else {
                     for (int a = 0; a < 3; a++) {
                         float p = Float.intBitsToFloat(words[e + a]);
@@ -524,6 +823,14 @@ final class RayTracingLightTree {
                         words[b + 4 + a] = Float.floatToRawIntBits(Math.max(p, Math.max(q, r)));
                     }
                     words[b + 3] = words[e + 11];
+                    float area = Float.intBitsToFloat(words[e + 3]);
+                    words[b + 7] = area < TWO_SIDED_EMITTER_AREA_THRESHOLD
+                        ? FULL_SPHERE_CONE
+                        : packCone(
+                            Float.intBitsToFloat(words[e + 12]),
+                            Float.intBitsToFloat(words[e + 13]),
+                            Float.intBitsToFloat(words[e + 14]),
+                            0.0F);
                 }
                 words[forwardOff + node] = packed | LEAF_FLAG;
                 words[leafNodesOff + packed] = node;
@@ -538,9 +845,9 @@ final class RayTracingLightTree {
                 }
                 words[b + 3] = Float.floatToRawIntBits(
                     Float.intBitsToFloat(words[l + 3]) + Float.intBitsToFloat(words[r + 3]));
+                words[b + 7] = mergeCones(words[l + 7], words[r + 7]);
                 words[forwardOff + node] = left;
             }
-            words[b + 7] = Float.floatToRawIntBits(MIN_SOFTENING_DISTANCE_SQUARED);
             words[reverseOff + node] = node == 0 ? -1 : (node - 1) / 2;
         }
     }
@@ -615,18 +922,28 @@ final class RayTracingLightTree {
         private final int[] words;
         private final int emitterCount;
         private final boolean gpuBuild;
+        private final boolean topLevelOnly;
+        private final SectionEmitters[] packedSections;
 
-        private Data(int[] words, int emitterCount, boolean gpuBuild) {
+        private Data(
+            int[] words,
+            int emitterCount,
+            boolean gpuBuild,
+            boolean topLevelOnly,
+            SectionEmitters[] packedSections
+        ) {
             this.words = words;
             this.emitterCount = emitterCount;
             this.gpuBuild = gpuBuild;
+            this.topLevelOnly = topLevelOnly;
+            this.packedSections = packedSections;
         }
 
         static Data empty() {
             int[] words = new int[HEADER_WORDS];
             words[5] = HEADER_WORDS;
             words[7] = HEADER_WORDS;
-            return new Data(words, 0, false);
+            return new Data(words, 0, false, false, new SectionEmitters[0]);
         }
 
         Data withMaterialMapLength(int length) {
@@ -637,12 +954,20 @@ final class RayTracingLightTree {
         int[] words() { return this.words; }
         int emitterCount() { return this.emitterCount; }
         boolean gpuBuild() { return this.gpuBuild; }
+        boolean topLevelOnly() { return this.topLevelOnly; }
+        SectionEmitters[] packedSections() { return this.packedSections; }
+
+        void patchSectionBda(int packedSectionIdx, long bda) {
+            setSectionLocalBda(this.words, packedSectionIdx, bda);
+        }
 
         /** Same top-level heap reduction as compute, used after GPU build failure and in tests. */
         int[] completeOnCpu() {
             if (!gpuBuild) return words;
             int[] result = words.clone();
-            reduceHeapRange(result, HEADER_WORDS, result[2], result[3], result[4], result[7], result[1], true);
+            int sectionConesOff = sectionConesOffset(result);
+            reduceHeapRange(result, HEADER_WORDS, result[2], result[3], result[4], result[7],
+                sectionConesOff, result[1], true);
             return result;
         }
     }

@@ -56,16 +56,22 @@ void main() {
     vec3 dynamicShadowDelta = directSample.rgb;
     vec4 diffuseSample = imageLoad(noisyDiffuse, pixel);
     vec4 specularSample = imageLoad(noisySpecular, pixel);
-    // Valid surface observations include zero-radiance samples; RayGen supplies their guide
-    // distance independently of sample energy. Fall back only for genuinely invalid guides,
-    // never merely because the current Monte Carlo sample happened to be black.
+    // Valid surface observations include zero-hitT samples where the current frame's probabilistic
+    // lobe split sampled the other lobe and NRD reconstructed hit distance via AREA_3X3/AREA_5X5.
+    // Only negative/NaN guides (invalid surface) or non-finite NRD outputs fall back to raw RGB.
     vec3 diffuseSignal = diffuseSample.rgb;
     vec3 specularSignal = specularSample.rgb;
-    if (diffuseSample.a > 0.0) {
-        diffuseSignal = imageLoad(denoisedDiffuse, pixel).rgb;
+    if (diffuseSample.a >= 0.0) {
+        vec3 filteredDiffuse = imageLoad(denoisedDiffuse, pixel).rgb;
+        if (!any(isnan(filteredDiffuse)) && !any(isinf(filteredDiffuse))) {
+            diffuseSignal = filteredDiffuse;
+        }
     }
-    if (specularSample.a > 0.0) {
-        specularSignal = imageLoad(denoisedSpecular, pixel).rgb;
+    if (specularSample.a >= 0.0) {
+        vec3 filteredSpecular = imageLoad(denoisedSpecular, pixel).rgb;
+        if (!any(isnan(filteredSpecular)) && !any(isinf(filteredSpecular))) {
+            specularSignal = filteredSpecular;
+        }
     }
     vec3 diffuse = yCoCgToLinear(diffuseSignal) * max(diffuseMaterial.rgb, vec3(0.02));
     vec3 specular = yCoCgToLinear(specularSignal)

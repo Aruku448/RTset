@@ -97,19 +97,24 @@ public final class GpuLightTreeMathTest {
     private static float f(int[] w, int node, int a) { return Float.intBitsToFloat(w[8+8*node+a]); }
     private static void checkBounds(int[] w, int node) {
         int link = w[w[2]+node];
+        int sectionConesOff = RayTracingLightTree.sectionConesOffset(w);
+        int expectedCone;
         if (link < 0) {
-            int e = w[4]+16*(link & Integer.MAX_VALUE);
+            int packed = link & Integer.MAX_VALUE;
+            int e = w[4]+16*packed;
             for (int a=0; a<3; a++) {
                 if (f(w,node,a)!=Float.intBitsToFloat(w[e+a]) || f(w,node,4+a)!=Float.intBitsToFloat(w[e+4+a])) throw new AssertionError("leaf bounds");
             }
             if (f(w,node,3)!=Float.intBitsToFloat(w[e+3])) throw new AssertionError("leaf power");
+            expectedCone = w[sectionConesOff + packed];
         } else {
             checkBounds(w,link); checkBounds(w,link+1);
             for (int a=0; a<3; a++) if (f(w,node,a)!=Math.min(f(w,link,a),f(w,link+1,a))
                 || f(w,node,4+a)!=Math.max(f(w,link,4+a),f(w,link+1,4+a))) throw new AssertionError("aggregate bounds");
             if (f(w,node,3)!=f(w,link,3)+f(w,link+1,3)) throw new AssertionError("aggregate power");
+            expectedCone = RayTracingLightTree.mergeCones(w[8+8*link+7], w[8+8*(link+1)+7]);
         }
-        if (f(w,node,7)!=.25F) throw new AssertionError("softening ABI");
+        if (w[8+8*node+7] != expectedCone) throw new AssertionError("packed cone ABI");
     }
     private static double distance(int[] w, int node) {
         double d=.25;

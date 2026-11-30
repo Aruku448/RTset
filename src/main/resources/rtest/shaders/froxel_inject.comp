@@ -68,7 +68,7 @@ float lightNodeDist2(uint nodesBase, uint node, vec3 point) {
     vec3 mn = vec3(lightNodeFloat(nodesBase, node, 0u), lightNodeFloat(nodesBase, node, 1u), lightNodeFloat(nodesBase, node, 2u));
     vec3 mx = vec3(lightNodeFloat(nodesBase, node, 4u), lightNodeFloat(nodesBase, node, 5u), lightNodeFloat(nodesBase, node, 6u));
     vec3 d = point - clamp(point, mn, mx);
-    return dot(d, d) + lightNodeFloat(nodesBase, node, 7u);
+    return dot(d, d) + 0.25;
 }
 
 uint walkLightTree(uint nodesBase, uint forwardBase, vec3 point, inout float value, inout float pdf) {
@@ -97,9 +97,10 @@ uint walkLightTree(uint nodesBase, uint forwardBase, vec3 point, inout float val
 }
 
 vec3 sampleLocalLights(vec3 scenePos, vec3 viewDir, float seed) {
-    uint emitterCount = lightData.values[0];
+    uint topNodes = lightData.values[0];
     uint sectionCount = lightData.values[1];
-    if (emitterCount == 0u || sectionCount == 0u) return vec3(0.0);
+    uint emitterCount = lightData.values[6];
+    if (topNodes == 0u || sectionCount == 0u || emitterCount == 0u) return vec3(0.0);
 
     vec3 accum = vec3(0.0);
     const int SAMPLES = 2;
@@ -119,7 +120,7 @@ vec3 sampleLocalLights(vec3 scenePos, vec3 viewDir, float seed) {
             scenePos - sOffset, u, pdf);
         if (localEmitter == LIGHT_NO_EMITTER || localEmitter >= lightData.values[sm + 11u]) continue;
 
-        uint eb = lightData.values[sm + 12u] + localEmitter * LIGHT_EMITTER_WORDS;
+        uint eb = localBase + 4u + localNodeCount * 10u + localEmitter * LIGHT_EMITTER_WORDS;
         vec3 p0 = vec3(uintBitsToFloat(lightData.values[eb + 0u]),
                        uintBitsToFloat(lightData.values[eb + 1u]),
                        uintBitsToFloat(lightData.values[eb + 2u])) + sOffset;
@@ -129,18 +130,24 @@ vec3 sampleLocalLights(vec3 scenePos, vec3 viewDir, float seed) {
         vec3 e2 = vec3(uintBitsToFloat(lightData.values[eb + 8u]),
                        uintBitsToFloat(lightData.values[eb + 9u]),
                        uintBitsToFloat(lightData.values[eb + 10u]));
-        vec3 emission = vec3(uintBitsToFloat(lightData.values[eb + 12u]),
-                             uintBitsToFloat(lightData.values[eb + 13u]),
-                             uintBitsToFloat(lightData.values[eb + 14u]));
         float area = max(uintBitsToFloat(lightData.values[eb + 3u]), 0.01);
+        float emitterStrength = max(uintBitsToFloat(lightData.values[eb + 7u]), 0.0);
+        if (!(emitterStrength > 0.0)) continue;
+        // Two-level lightData stores scalar emitterEmission at eb+7 (eb+12..14 is the normal).
+        vec3 emission = vec3(1.0, 0.78, 0.52) * emitterStrength;
         vec3 lightPos = p0 + (e1 + e2) * 0.3333;
         vec3 toLight = lightPos - scenePos;
         float dist2 = dot(toLight, toLight);
         if (dist2 > 48.0 * 48.0) continue;
         vec3 lightDir = toLight * inversesqrt(max(dist2, 1.0e-4));
+        vec3 emitterNormal = vec3(
+            uintBitsToFloat(lightData.values[eb + 12u]),
+            uintBitsToFloat(lightData.values[eb + 13u]),
+            uintBitsToFloat(lightData.values[eb + 14u]));
+        float emitCos = max(dot(emitterNormal, -lightDir), 0.15);
         float phase = phaseHG(dot(viewDir, lightDir), 0.35);
         // Smooth distance falloff clamped at 1.25 m radius to prevent fireflies in froxels.
-        float atten = area / (dist2 + 1.5);
+        float atten = area * emitCos / (dist2 + 1.5);
         vec3 contrib = emission * atten * phase / max(pdf * float(SAMPLES), 1.0e-5);
         accum += min(contrib, vec3(3.0));
     }

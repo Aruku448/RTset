@@ -15,6 +15,7 @@ import org.lwjgl.vulkan.KHRAccelerationStructure;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkAccelerationStructureBuildGeometryInfoKHR;
+import org.lwjgl.vulkan.VkAccelerationStructureBuildRangeInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureBuildSizesInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureCreateInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureDeviceAddressInfoKHR;
@@ -121,14 +122,53 @@ final class VulkanAccelerationResources {
 }
 
 final class AccelerationStructure implements AutoCloseable {
+    static final int DYNAMIC_BUILD_FLAGS =
+        KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+            | KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    static final int STATIC_BLAS_BUILD_FLAGS =
+        KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+            | KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+
+    static final class CompactedStorage implements AutoCloseable {
+        final VulkanDevice device;
+        final NativeBuffer storage;
+        final long handle;
+        final long deviceAddress;
+        private boolean consumed;
+        private boolean closed;
+
+        CompactedStorage(VulkanDevice device, NativeBuffer storage, long handle, long deviceAddress) {
+            this.device = device;
+            this.storage = storage;
+            this.handle = handle;
+            this.deviceAddress = deviceAddress;
+        }
+
+        @Override
+        public void close() {
+            if (closed || consumed) {
+                return;
+            }
+            closed = true;
+            try {
+                KHRAccelerationStructure.vkDestroyAccelerationStructureKHR(device.vkDevice(), handle, null);
+            } finally {
+                storage.close();
+            }
+        }
+    }
+
     final VulkanDevice device;
-    final NativeBuffer storage;
-    final long handle;
-    final long deviceAddress;
+    NativeBuffer storage;
+    long handle;
+    long deviceAddress;
     final long scratchSize;
     NativeBuffer inputBuffer;
     final boolean topLevel;
     final int primitiveCount;
+    final int opaquePrimitiveCount;
+    final boolean staticBlas;
+    final int buildFlags;
     boolean closed;
 
     private AccelerationStructure(
@@ -139,7 +179,10 @@ final class AccelerationStructure implements AutoCloseable {
         long scratchSize,
         NativeBuffer inputBuffer,
         boolean topLevel,
-        int primitiveCount
+        int primitiveCount,
+        int opaquePrimitiveCount,
+        boolean staticBlas,
+        int buildFlags
     ) {
         this.device = device;
         this.storage = storage;
@@ -149,29 +192,84 @@ final class AccelerationStructure implements AutoCloseable {
         this.inputBuffer = inputBuffer;
         this.topLevel = topLevel;
         this.primitiveCount = primitiveCount;
+        this.opaquePrimitiveCount = opaquePrimitiveCount;
+        this.staticBlas = staticBlas;
+        this.buildFlags = buildFlags;
     }
 
     static AccelerationStructure createBottomLevel(VulkanDevice device, NativeBuffer vertices, int primitiveCount) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkAccelerationStructureGeometryTrianglesDataKHR triangles = VkAccelerationStructureGeometryTrianglesDataKHR
-                .calloc(stack)
-                .sType$Default()
-                .vertexFormat(VK10.VK_FORMAT_R32G32B32_SFLOAT)
-                .vertexStride(3L * Float.BYTES)
-                .maxVertex(primitiveCount * 3 - 1)
-                .indexType(KHRAccelerationStructure.VK_INDEX_TYPE_NONE_KHR);
-            triangles.vertexData(address -> address.deviceAddress(vertices.deviceAddress()));
-            VkAccelerationStructureGeometryKHR geometry = VkAccelerationStructureGeometryKHR.calloc(stack)
-                .sType$Default().geometryType(KHRAccelerationStructure.VK_GEOMETRY_TYPE_TRIANGLES_KHR)
-                .flags(0);
-            geometry.geometry().triangles(triangles);
+            VkAccelerationStructureGeometryKHR.Buffer geometries = triangleGeometries(
+                stack, vertices.deviceAddress(), primitiveCount, 0, false);
             return create(
                 device,
-                geometry,
+                geometries,
+                stack.ints(primitiveCount),
                 primitiveCount,
+                0,
                 KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
                 vertices,
-                false
+                false,
+                false,
+                DYNAMIC_BUILD_FLAGS
+            );
+        }
+    }
+
+    static AccelerationStructure createStaticSingleGeometryBottomLevel(
+        VulkanDevice device,
+        NativeBuffer vertices,
+        int primitiveCount
+    ) {
+        if (primitiveCount <= 0) {
+            throw new IllegalArgumentException(
+                "Invalid static BLAS primitive count: total=" + primitiveCount);
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkAccelerationStructureGeometryKHR.Buffer geometries = triangleGeometries(
+                stack, vertices.deviceAddress(), primitiveCount, -1, true);
+            return create(
+                device,
+                geometries,
+                stack.ints(primitiveCount),
+                primitiveCount,
+                -1,
+                KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                vertices,
+                false,
+                true,
+                STATIC_BLAS_BUILD_FLAGS
+            );
+        }
+    }
+
+    static AccelerationStructure createStaticBottomLevel(
+        VulkanDevice device,
+        NativeBuffer vertices,
+        int primitiveCount,
+        int opaquePrimitiveCount
+    ) {
+        if (primitiveCount <= 0 || opaquePrimitiveCount < 0 || opaquePrimitiveCount > primitiveCount) {
+            throw new IllegalArgumentException(
+                "Invalid static BLAS primitive counts: total=" + primitiveCount + ", opaque=" + opaquePrimitiveCount);
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkAccelerationStructureGeometryKHR.Buffer geometries = triangleGeometries(
+                stack, vertices.deviceAddress(), primitiveCount, opaquePrimitiveCount, true);
+            java.nio.IntBuffer maxCounts = geometries.remaining() == 2
+                ? stack.ints(opaquePrimitiveCount, primitiveCount - opaquePrimitiveCount)
+                : stack.ints(primitiveCount);
+            return create(
+                device,
+                geometries,
+                maxCounts,
+                primitiveCount,
+                opaquePrimitiveCount,
+                KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                vertices,
+                false,
+                true,
+                STATIC_BLAS_BUILD_FLAGS
             );
         }
     }
@@ -181,43 +279,134 @@ final class AccelerationStructure implements AutoCloseable {
             VkAccelerationStructureGeometryInstancesDataKHR data = VkAccelerationStructureGeometryInstancesDataKHR
                 .calloc(stack).sType$Default().arrayOfPointers(false);
             data.data(address -> address.deviceAddress(instances.deviceAddress()));
-            VkAccelerationStructureGeometryKHR geometry = VkAccelerationStructureGeometryKHR.calloc(stack)
+            VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(1, stack);
+            geometries.get(0)
                 .sType$Default().geometryType(KHRAccelerationStructure.VK_GEOMETRY_TYPE_INSTANCES_KHR)
-                .flags(0);
-            geometry.geometry().instances(data);
+                .flags(0)
+                .geometry().instances(data);
             return create(
                 device,
-                geometry,
+                geometries,
+                stack.ints(instanceCount),
                 instanceCount,
+                0,
                 KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
                 instances,
-                true
+                true,
+                false,
+                DYNAMIC_BUILD_FLAGS
             );
         }
     }
 
+    private static VkAccelerationStructureGeometryKHR.Buffer triangleGeometries(
+        MemoryStack stack,
+        long inputAddress,
+        int primitiveCount,
+        int opaquePrimitiveCount,
+        boolean staticBlas
+    ) {
+        if (!staticBlas || opaquePrimitiveCount < 0) {
+            VkAccelerationStructureGeometryTrianglesDataKHR triangles = VkAccelerationStructureGeometryTrianglesDataKHR
+                .calloc(stack)
+                .sType$Default()
+                .vertexFormat(VK10.VK_FORMAT_R32G32B32_SFLOAT)
+                .vertexStride(3L * Float.BYTES)
+                .maxVertex(primitiveCount * 3 - 1)
+                .indexType(KHRAccelerationStructure.VK_INDEX_TYPE_NONE_KHR);
+            triangles.vertexData(address -> address.deviceAddress(inputAddress));
+            VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(1, stack);
+            geometries.get(0).sType$Default()
+                .geometryType(KHRAccelerationStructure.VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+                .flags(0)
+                .geometry().triangles(triangles);
+            return geometries;
+        }
+        int nonOpaquePrimitiveCount = primitiveCount - opaquePrimitiveCount;
+        if (opaquePrimitiveCount == primitiveCount) {
+            VkAccelerationStructureGeometryTrianglesDataKHR triangles = VkAccelerationStructureGeometryTrianglesDataKHR
+                .calloc(stack)
+                .sType$Default()
+                .vertexFormat(VK10.VK_FORMAT_R32G32B32_SFLOAT)
+                .vertexStride(3L * Float.BYTES)
+                .maxVertex(primitiveCount * 3 - 1)
+                .indexType(KHRAccelerationStructure.VK_INDEX_TYPE_NONE_KHR);
+            triangles.vertexData(address -> address.deviceAddress(inputAddress));
+            VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(1, stack);
+            geometries.get(0).sType$Default()
+                .geometryType(KHRAccelerationStructure.VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+                .flags(KHRAccelerationStructure.VK_GEOMETRY_OPAQUE_BIT_KHR)
+                .geometry().triangles(triangles);
+            return geometries;
+        }
+        if (opaquePrimitiveCount == 0) {
+            VkAccelerationStructureGeometryTrianglesDataKHR triangles = VkAccelerationStructureGeometryTrianglesDataKHR
+                .calloc(stack)
+                .sType$Default()
+                .vertexFormat(VK10.VK_FORMAT_R32G32B32_SFLOAT)
+                .vertexStride(3L * Float.BYTES)
+                .maxVertex(primitiveCount * 3 - 1)
+                .indexType(KHRAccelerationStructure.VK_INDEX_TYPE_NONE_KHR);
+            triangles.vertexData(address -> address.deviceAddress(inputAddress));
+            VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(1, stack);
+            geometries.get(0).sType$Default()
+                .geometryType(KHRAccelerationStructure.VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+                .flags(KHRAccelerationStructure.VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR)
+                .geometry().triangles(triangles);
+            return geometries;
+        }
+        long nonOpaqueAddress = inputAddress + (long)opaquePrimitiveCount * 3L * 3L * Float.BYTES;
+        VkAccelerationStructureGeometryTrianglesDataKHR opaqueTriangles = VkAccelerationStructureGeometryTrianglesDataKHR
+            .calloc(stack)
+            .sType$Default()
+            .vertexFormat(VK10.VK_FORMAT_R32G32B32_SFLOAT)
+            .vertexStride(3L * Float.BYTES)
+            .maxVertex(opaquePrimitiveCount * 3 - 1)
+            .indexType(KHRAccelerationStructure.VK_INDEX_TYPE_NONE_KHR);
+        opaqueTriangles.vertexData(address -> address.deviceAddress(inputAddress));
+        VkAccelerationStructureGeometryTrianglesDataKHR nonOpaqueTriangles = VkAccelerationStructureGeometryTrianglesDataKHR
+            .calloc(stack)
+            .sType$Default()
+            .vertexFormat(VK10.VK_FORMAT_R32G32B32_SFLOAT)
+            .vertexStride(3L * Float.BYTES)
+            .maxVertex(nonOpaquePrimitiveCount * 3 - 1)
+            .indexType(KHRAccelerationStructure.VK_INDEX_TYPE_NONE_KHR);
+        nonOpaqueTriangles.vertexData(address -> address.deviceAddress(nonOpaqueAddress));
+        VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(2, stack);
+        geometries.get(0).sType$Default()
+            .geometryType(KHRAccelerationStructure.VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+            .flags(KHRAccelerationStructure.VK_GEOMETRY_OPAQUE_BIT_KHR)
+            .geometry().triangles(opaqueTriangles);
+        geometries.get(1).sType$Default()
+            .geometryType(KHRAccelerationStructure.VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+            .flags(KHRAccelerationStructure.VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR)
+            .geometry().triangles(nonOpaqueTriangles);
+        return geometries;
+    }
+
     private static AccelerationStructure create(
         VulkanDevice device,
-        VkAccelerationStructureGeometryKHR geometry,
+        VkAccelerationStructureGeometryKHR.Buffer geometries,
+        java.nio.IntBuffer maxPrimitiveCounts,
         int primitiveCount,
+        int opaquePrimitiveCount,
         int type,
         NativeBuffer inputBuffer,
-        boolean topLevel
+        boolean topLevel,
+        boolean staticBlas,
+        int buildFlags
     ) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkAccelerationStructureBuildGeometryInfoKHR sizeInfo = VkAccelerationStructureBuildGeometryInfoKHR
-                .calloc(stack).sType$Default().type(type).flags(
-                    KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
-                        | KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+                .calloc(stack).sType$Default().type(type).flags(buildFlags)
                 .mode(KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
-                .geometryCount(1).pGeometries(VkAccelerationStructureGeometryKHR.calloc(1, stack));
-            sizeInfo.pGeometries().get(0).set(geometry);
+                .geometryCount(geometries.remaining()).pGeometries(geometries);
             VkAccelerationStructureBuildSizesInfoKHR sizes = VkAccelerationStructureBuildSizesInfoKHR.calloc(stack).sType$Default();
             KHRAccelerationStructure.vkGetAccelerationStructureBuildSizesKHR(
                 device.vkDevice(),
                 KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                 sizeInfo,
-                stack.ints(primitiveCount),
+                maxPrimitiveCounts,
                 sizes
             );
             long alignment = Math.max(1L, RayTracingSupport.queryLimits(device).minScratchAlignment());
@@ -242,15 +431,22 @@ final class AccelerationStructure implements AutoCloseable {
                 VkAccelerationStructureDeviceAddressInfoKHR addressInfo = VkAccelerationStructureDeviceAddressInfoKHR
                     .calloc(stack).sType$Default().accelerationStructure(accelerationStructure);
                 long deviceAddress = KHRAccelerationStructure.vkGetAccelerationStructureDeviceAddressKHR(device.vkDevice(), addressInfo);
+                boolean allowUpdate = (buildFlags & KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+                long scratchSize = allowUpdate
+                    ? Math.max(sizes.buildScratchSize(), sizes.updateScratchSize())
+                    : sizes.buildScratchSize();
                 return new AccelerationStructure(
                     device,
                     storage,
                     accelerationStructure,
                     deviceAddress,
-                    Math.max(sizes.buildScratchSize(), sizes.updateScratchSize()),
+                    scratchSize,
                     inputBuffer,
                     topLevel,
-                    primitiveCount
+                    primitiveCount,
+                    opaquePrimitiveCount,
+                    staticBlas,
+                    buildFlags
                 );
             } catch (Throwable throwable) {
                 if (accelerationStructure != VK10.VK_NULL_HANDLE) {
@@ -263,20 +459,113 @@ final class AccelerationStructure implements AutoCloseable {
         }
     }
 
+    static CompactedStorage createCompactedStorage(VulkanDevice device, long compactedSize) {
+        if (compactedSize <= 0L) {
+            throw new IllegalArgumentException("Compacted acceleration structure size must be positive");
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long alignment = Math.max(1L, RayTracingSupport.queryLimits(device).minScratchAlignment());
+            NativeBuffer storage = NativeBuffer.create(
+                device,
+                VulkanAccelerationResources.alignUp(compactedSize, alignment),
+                KHRAccelerationStructure.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+                    | VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                false
+            );
+            long accelerationStructure = VK10.VK_NULL_HANDLE;
+            try {
+                VkAccelerationStructureCreateInfoKHR createInfo = VkAccelerationStructureCreateInfoKHR.calloc(stack)
+                    .sType$Default().buffer(storage.buffer).offset(0).size(compactedSize)
+                    .type(KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
+                LongBuffer handle = stack.callocLong(1);
+                VulkanUtils.crashIfFailure(
+                    device,
+                    KHRAccelerationStructure.vkCreateAccelerationStructureKHR(device.vkDevice(), createInfo, null, handle),
+                    "Failed to create compacted acceleration structure"
+                );
+                accelerationStructure = handle.get(0);
+                VkAccelerationStructureDeviceAddressInfoKHR addressInfo = VkAccelerationStructureDeviceAddressInfoKHR
+                    .calloc(stack).sType$Default().accelerationStructure(accelerationStructure);
+                long deviceAddress = KHRAccelerationStructure.vkGetAccelerationStructureDeviceAddressKHR(device.vkDevice(), addressInfo);
+                return new CompactedStorage(device, storage, accelerationStructure, deviceAddress);
+            } catch (Throwable throwable) {
+                if (accelerationStructure != VK10.VK_NULL_HANDLE) {
+                    KHRAccelerationStructure.vkDestroyAccelerationStructureKHR(
+                        device.vkDevice(), accelerationStructure, null);
+                }
+                storage.close();
+                throw throwable;
+            }
+        }
+    }
+
+    void commitCompactedStorage(CompactedStorage compacted) {
+        if (closed || compacted.closed || compacted.consumed) {
+            throw new IllegalStateException("Cannot commit closed or already-consumed compacted storage");
+        }
+        long oldHandle = this.handle;
+        NativeBuffer oldStorage = this.storage;
+        compacted.consumed = true;
+        this.storage = compacted.storage;
+        this.handle = compacted.handle;
+        this.deviceAddress = compacted.deviceAddress;
+        try {
+            KHRAccelerationStructure.vkDestroyAccelerationStructureKHR(device.vkDevice(), oldHandle, null);
+        } finally {
+            oldStorage.close();
+        }
+    }
+
+    void clearInputBuffer() {
+        this.inputBuffer = null;
+    }
+
+    int geometryCount() {
+        return staticBlas && opaquePrimitiveCount > 0 && opaquePrimitiveCount < primitiveCount ? 2 : 1;
+    }
+
+    VkAccelerationStructureBuildRangeInfoKHR.Buffer buildRanges(MemoryStack stack) {
+        return buildRanges(stack, primitiveCount, opaquePrimitiveCount, staticBlas);
+    }
+
+    static VkAccelerationStructureBuildRangeInfoKHR.Buffer buildRanges(
+        MemoryStack stack, int primitiveCount, int opaquePrimitiveCount, boolean staticBlas
+    ) {
+        if (staticBlas && opaquePrimitiveCount > 0 && opaquePrimitiveCount < primitiveCount) {
+            VkAccelerationStructureBuildRangeInfoKHR.Buffer ranges =
+                VkAccelerationStructureBuildRangeInfoKHR.calloc(2, stack);
+            ranges.get(0).primitiveCount(opaquePrimitiveCount);
+            ranges.get(1).primitiveCount(primitiveCount - opaquePrimitiveCount);
+            return ranges;
+        }
+        VkAccelerationStructureBuildRangeInfoKHR.Buffer ranges =
+            VkAccelerationStructureBuildRangeInfoKHR.calloc(1, stack);
+        ranges.get(0).primitiveCount(primitiveCount);
+        return ranges;
+    }
+
     VkAccelerationStructureBuildGeometryInfoKHR.Buffer buildInfo(MemoryStack stack, long scratchAddress, boolean update) {
         return buildInfo(stack, inputBuffer.deviceAddress(), scratchAddress, update);
     }
 
     VkAccelerationStructureBuildGeometryInfoKHR.Buffer buildInfo(
         MemoryStack stack, long inputAddress, long scratchAddress, boolean update) {
-        return buildInfo(stack, handle, inputAddress, scratchAddress, primitiveCount, topLevel, update);
+        return buildInfo(stack, handle, inputAddress, scratchAddress, primitiveCount,
+            opaquePrimitiveCount, topLevel, staticBlas, update);
     }
 
     // Pure command encoding is also exercised without a Vulkan device by the contract tests.
     static VkAccelerationStructureBuildGeometryInfoKHR.Buffer buildInfo(MemoryStack stack, long handle,
             long inputAddress, long scratchAddress, int primitiveCount, boolean topLevel, boolean update) {
-        VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(1, stack);
+        return buildInfo(stack, handle, inputAddress, scratchAddress, primitiveCount, 0, topLevel, false, update);
+    }
+
+    static VkAccelerationStructureBuildGeometryInfoKHR.Buffer buildInfo(MemoryStack stack, long handle,
+            long inputAddress, long scratchAddress, int primitiveCount, int opaquePrimitiveCount,
+            boolean topLevel, boolean staticBlas, boolean update) {
+        VkAccelerationStructureGeometryKHR.Buffer geometries;
         if (topLevel) {
+            geometries = VkAccelerationStructureGeometryKHR.calloc(1, stack);
             VkAccelerationStructureGeometryInstancesDataKHR instances = VkAccelerationStructureGeometryInstancesDataKHR
                 .calloc(stack).sType$Default().arrayOfPointers(false);
             instances.data(address -> address.deviceAddress(inputAddress));
@@ -285,31 +574,23 @@ final class AccelerationStructure implements AutoCloseable {
                 .flags(0)
                 .geometry().instances(instances);
         } else {
-            VkAccelerationStructureGeometryTrianglesDataKHR triangles = VkAccelerationStructureGeometryTrianglesDataKHR
-                .calloc(stack)
-                .sType$Default()
-                .vertexFormat(VK10.VK_FORMAT_R32G32B32_SFLOAT)
-                .vertexStride(3L * Float.BYTES)
-                .maxVertex(primitiveCount * 3 - 1)
-                .indexType(KHRAccelerationStructure.VK_INDEX_TYPE_NONE_KHR);
-            triangles.vertexData(address -> address.deviceAddress(inputAddress));
-            geometries.get(0).sType$Default()
-                .geometryType(KHRAccelerationStructure.VK_GEOMETRY_TYPE_TRIANGLES_KHR)
-                .flags(0)
-                .geometry().triangles(triangles);
+            geometries = triangleGeometries(stack, inputAddress, primitiveCount, opaquePrimitiveCount, staticBlas);
         }
 
+        int flags = staticBlas ? STATIC_BLAS_BUILD_FLAGS : DYNAMIC_BUILD_FLAGS;
+        if (update && (flags & KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) == 0) {
+            throw new IllegalStateException("UPDATE requested on an acceleration structure built without ALLOW_UPDATE");
+        }
         VkAccelerationStructureBuildGeometryInfoKHR.Buffer info = VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
         info.get(0).sType$Default()
             .type(topLevel
                 ? KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
                 : KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-            .flags(KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
-                | KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+            .flags(flags)
             .mode(update ? KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
             .srcAccelerationStructure(update ? handle : VK10.VK_NULL_HANDLE)
             .dstAccelerationStructure(handle)
-            .geometryCount(1)
+            .geometryCount(geometries.remaining())
             .pGeometries(geometries)
             .scratchData(address -> address.deviceAddress(scratchAddress));
         return info;

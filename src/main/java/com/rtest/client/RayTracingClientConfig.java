@@ -16,6 +16,7 @@ public final class RayTracingClientConfig {
 
     public final PostProcessingSettings post;
     public final ModConfigSpec.BooleanValue gpuLightTreeEnabled;
+    public final ModConfigSpec.BooleanValue radianceCacheEnabled;
     public final ModConfigSpec.DoubleValue sunIntensity;
     public final ModConfigSpec.BooleanValue sunDaylightIntensityEnabled;
     public final ModConfigSpec.DoubleValue sunDaylightPeakIntensity;
@@ -156,6 +157,9 @@ public final class RayTracingClientConfig {
             .define("gpuCrashDiagnostics", false);
         auditSpec = auditBuilder.build();
         gpuLightTreeEnabled = builder.comment("Build large emissive light trees using GPU compute; small trees stay on CPU.").define("gpuLightTreeEnabled", true);
+        radianceCacheEnabled = builder
+            .comment("Enable spatial-hash world-space diffuse irradiance cache for secondary bounce acceleration (experimental; default off until GPU validation).")
+            .define("radianceCacheEnabled", false);
         sunIntensity = builder
             .comment("Solar source intensity used consistently by direct sunlight, the physical sky and solar atmospheric scattering. Values above 2 allow bright daylight under fixed display exposure.")
             .defineInRange("sunIntensity", 12.07D, 0.0D, 16.0D);
@@ -399,22 +403,22 @@ public final class RayTracingClientConfig {
             .defineInRange("nrdStrength", 1.0D, 0.0D, 1.0D);
         nrdHitDistanceReconstruction = builder
             .comment("NRD hit-distance reconstruction kernel: off, area_3x3, or area_5x5.")
-            .define("nrdHitDistanceReconstruction", "area_3x3");
+            .define("nrdHitDistanceReconstruction", "area_5x5");
         nrdDiffusePrepassBlurRadius = builder
-            .comment("REBLUR diffuse pre-pass radius in pixels; disabled by default to preserve detail and skip its dispatch.")
-            .defineInRange("nrdDiffusePrepassBlurRadius", 0.0D, 0.0D, 96.0D);
+            .comment("REBLUR diffuse pre-pass radius in pixels; stabilizes 1-spp variance before temporal accumulation.")
+            .defineInRange("nrdDiffusePrepassBlurRadius", 24.0D, 0.0D, 96.0D);
         nrdSpecularPrepassBlurRadius = builder
-            .comment("REBLUR specular pre-pass radius in pixels; disabled by default to preserve detail and skip its dispatch.")
-            .defineInRange("nrdSpecularPrepassBlurRadius", 0.0D, 0.0D, 96.0D);
+            .comment("REBLUR specular pre-pass radius in pixels; stabilizes sparse glossy reflections and fireflies.")
+            .defineInRange("nrdSpecularPrepassBlurRadius", 32.0D, 0.0D, 96.0D);
         nrdMinHitDistanceWeight = builder
             .comment("REBLUR minimum hit-distance weight; larger values suppress shadow sensitivity.")
             .defineInRange("nrdMinHitDistanceWeight", 0.1D, 0.0001D, 0.2D);
         nrdMinBlurRadius = builder
-            .comment("REBLUR minimum spatial blur radius after convergence; small by default to retain contact detail.")
-            .defineInRange("nrdMinBlurRadius", 0.5D, 0.0D, 16.0D);
+            .comment("REBLUR minimum spatial blur radius after convergence; suppresses residual 1-spp grain while keeping contact detail.")
+            .defineInRange("nrdMinBlurRadius", 1.5D, 0.0D, 16.0D);
         nrdMaxBlurRadius = builder
-            .comment("REBLUR base spatial blur radius before convergence reduces it; detail-first default.")
-            .defineInRange("nrdMaxBlurRadius", 8.0D, 1.0D, 96.0D);
+            .comment("REBLUR base spatial blur radius before convergence reduces it.")
+            .defineInRange("nrdMaxBlurRadius", 26.0D, 1.0D, 96.0D);
         nrdLobeAngleFraction = builder
             .comment("REBLUR normal rejection sensitivity as a fraction of the lobe angle.")
             .defineInRange("nrdLobeAngleFraction", 0.15D, 0.001D, 1.0D);
@@ -426,10 +430,10 @@ public final class RayTracingClientConfig {
             .defineInRange("nrdPlaneDistanceSensitivity", 0.02D, 0.0001D, 0.2D);
         nrdFastHistoryClampingSigmaScale = builder
             .comment("REBLUR standard-deviation scale used when clamping main history to fast history.")
-            .defineInRange("nrdFastHistoryClampingSigmaScale", 2.0D, 1.0D, 3.0D);
+            .defineInRange("nrdFastHistoryClampingSigmaScale", 2.5D, 1.0D, 3.0D);
         nrdFireflySuppressorMinRelativeScale = builder
-            .comment("REBLUR firefly suppression scale; the aggressive default targets sparse emissive-light samples.")
-            .defineInRange("nrdFireflySuppressorMinRelativeScale", 1.0D, 1.0D, 3.0D);
+            .comment("REBLUR firefly suppression scale; targets sparse emissive-light samples.")
+            .defineInRange("nrdFireflySuppressorMinRelativeScale", 1.5D, 1.0D, 3.0D);
         nrdDisocclusionThreshold = builder
             .comment("REBLUR relative depth threshold used to reject history during disocclusion.")
             .defineInRange("nrdDisocclusionThreshold", 0.01D, 0.0001D, 0.2D);
@@ -441,16 +445,16 @@ public final class RayTracingClientConfig {
             .defineInRange("nrdMaxFastAccumulatedFrameNum", 12, 1, 63);
         nrdHistoryFixFrameNum = builder
             .comment("Number of reconstructed frames after a history reset.")
-            .defineInRange("nrdHistoryFixFrameNum", 3, 0, 16);
+            .defineInRange("nrdHistoryFixFrameNum", 4, 0, 16);
         nrdAntiFirefly = builder
             .comment("Enable NRD's firefly suppression pass for sparse emissive-light samples.")
             .define("nrdAntiFirefly", true);
         nrdSpecularPrepassMotionOnly = builder
             .comment("Use the specular pre-pass only for motion estimation, not visible filtering.")
-            .define("nrdSpecularPrepassMotionOnly", true);
+            .define("nrdSpecularPrepassMotionOnly", false);
         nrdHistoryFixPixelStride = builder
-            .comment("Base stride of NRD's 5x5 history reconstruction kernel; keep repair local to reduce smearing.")
-            .defineInRange("nrdHistoryFixPixelStride", 4, 1, 64);
+            .comment("Base stride of NRD's 5x5 history reconstruction kernel after disocclusion.")
+            .defineInRange("nrdHistoryFixPixelStride", 12, 1, 64);
         nrdConvergenceScale = builder
             .comment("REBLUR convergence scale; larger values reduce blur faster after accumulation.")
             .defineInRange("nrdConvergenceScale", 1.0D, 0.1D, 4.0D);
@@ -472,11 +476,9 @@ public final class RayTracingClientConfig {
             .defineInRange("debugView", 0, 0, 11);
         emissionScale = builder
             .comment("Radiance scale applied to block-light emission, for both the directly visible"
-                + " glow and the light-tree area-light NEE. Minecraft light level 15 maps to 1.0 at"
-                + " scale 1.0, which is far below the sun's effective irradiance scale, so an indoor"
-                + " scene renders nearly black next to clipped lamps. Raise this until lantern-lit"
-                + " rooms read correctly.")
-            .defineInRange("emissionScale", 148.62D, 0.0D, 256.0D);
+                + " glow and the light-tree area-light NEE. Calibrated to sunIntensity (12-16) so a"
+                + " full level-15 lamp illuminates interiors cleanly without overexposing.")
+            .defineInRange("emissionScale", 12.0D, 0.0D, 256.0D);
     }
 
     public void save() {

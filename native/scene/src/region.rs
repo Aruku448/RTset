@@ -83,9 +83,28 @@ impl RegionStore {
         fragment: Option<SectionFragment>,
     ) -> RegionKey {
         let (key, slot) = RegionKey::from_section(sx, sy, sz);
+        if fragment.is_none() {
+            self.remove_section(sx, sy, sz);
+            return key;
+        }
         let bucket = self.regions.entry(key).or_insert_with(RegionBucket::new);
         bucket.set_slot(slot, fragment);
         key
+    }
+
+    pub fn remove_section(&mut self, sx: i32, sy: i32, sz: i32) -> bool {
+        let (key, slot) = RegionKey::from_section(sx, sy, sz);
+        let Some(bucket) = self.regions.get_mut(&key) else {
+            return false;
+        };
+        if slot >= SECTIONS_PER_REGION || bucket.slots[slot].is_none() {
+            return false;
+        }
+        bucket.set_slot(slot, None);
+        if bucket.slots.iter().all(Option::is_none) {
+            self.regions.remove(&key);
+        }
+        true
     }
 
     pub fn get(&self, key: &RegionKey) -> Option<&RegionBucket> {
@@ -126,5 +145,37 @@ mod tests {
         let (verts, mats) = store.get(&k1).unwrap().merge_packed();
         assert_eq!(verts.len(), 18);
         assert_eq!(mats.len(), 56);
+    }
+
+    #[test]
+    fn remove_section_updates_and_prunes_empty_region() {
+        let mut store = RegionStore::default();
+        let key = store.upsert_section(
+            1,
+            2,
+            3,
+            Some(SectionFragment {
+                vertices: vec![1.0; 9],
+                materials: vec![2.0; 28],
+            }),
+        );
+        store.upsert_section(
+            2,
+            2,
+            3,
+            Some(SectionFragment {
+                vertices: vec![3.0; 9],
+                materials: vec![4.0; 28],
+            }),
+        );
+        assert!(store.remove_section(1, 2, 3));
+        assert!(!store.remove_section(1, 2, 3));
+        let (verts, mats) = store.get(&key).unwrap().merge_packed();
+        assert_eq!(verts.len(), 9);
+        assert_eq!(mats.len(), 28);
+        assert_eq!(verts[0], 3.0);
+
+        assert!(store.remove_section(2, 2, 3));
+        assert!(store.get(&key).is_none());
     }
 }

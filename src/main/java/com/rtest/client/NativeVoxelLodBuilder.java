@@ -147,28 +147,40 @@ public final class NativeVoxelLodBuilder {
         return new SectionVoxelSnapshot(lx, ly, lz, voxels, rgba, flags);
     }
 
-    /** Executes Rust Binary Greedy Meshing on worker threads and assembles a {@link RayTracingTerrainLod.Node}. */
+    /** Executes Rust Binary Greedy Meshing in a single parallel batch FFI call and assembles a {@link RayTracingTerrainLod.Node}. */
     public static RayTracingTerrainLod.Node buildNode(
         NativeSceneBridge bridge,
         RayTracingTerrainLod.NodeKey key,
         NodeVoxelSnapshot snapshot
     ) {
-        if (bridge == null || snapshot == null || snapshot.isEmpty()) {
+        if (bridge == null || key == null || snapshot == null || snapshot.isEmpty()) {
             return null;
         }
-        List<NativeSceneBridge.VoxelMesh> builtMeshes = new ArrayList<>(snapshot.sections().size());
+        List<SectionVoxelSnapshot> sections = snapshot.sections();
+        List<SectionVoxelSnapshot> validSections = new ArrayList<>(sections.size());
+        List<NativeSceneBridge.BatchInput> batchInputs = new ArrayList<>(sections.size());
+        int lodLevel = key.level();
+        for (SectionVoxelSnapshot sec : sections) {
+            if (sec == null || sec.voxels() == null || sec.voxels().length != 4096
+                    || sec.paletteRgba() == null || sec.paletteFlags() == null
+                    || sec.paletteRgba().length != sec.paletteFlags().length) {
+                continue;
+            }
+            validSections.add(sec);
+            batchInputs.add(new NativeSceneBridge.BatchInput(
+                sec.voxels(), sec.paletteRgba(), sec.paletteFlags(), lodLevel));
+        }
+        if (batchInputs.isEmpty()) {
+            return null;
+        }
+
+        List<NativeSceneBridge.VoxelMesh> builtMeshes = bridge.buildVoxelBatch(batchInputs);
         int totalVertexFloats = 0;
         int totalMaterialFloats = 0;
-
-        for (SectionVoxelSnapshot sec : snapshot.sections()) {
-            NativeSceneBridge.VoxelMesh mesh = bridge.buildVoxelLod(
-                sec.voxels(), sec.paletteRgba(), sec.paletteFlags(), key.level());
-            if (mesh.vertices().length > 0) {
-                builtMeshes.add(mesh);
+        for (NativeSceneBridge.VoxelMesh mesh : builtMeshes) {
+            if (mesh != null && mesh.vertices().length > 0) {
                 totalVertexFloats += mesh.vertices().length;
                 totalMaterialFloats += mesh.materials().length;
-            } else {
-                builtMeshes.add(null);
             }
         }
         if (totalVertexFloats == 0) {
@@ -181,12 +193,12 @@ public final class NativeVoxelLodBuilder {
         int mOffset = 0;
 
         RayTracingTerrainLod.Bounds nodeBounds = RayTracingTerrainLod.boundsFor(key);
-        for (int i = 0; i < snapshot.sections().size(); i++) {
+        for (int i = 0; i < validSections.size(); i++) {
             NativeSceneBridge.VoxelMesh mesh = builtMeshes.get(i);
-            if (mesh == null) {
+            if (mesh == null || mesh.vertices().length == 0) {
                 continue;
             }
-            SectionVoxelSnapshot sec = snapshot.sections().get(i);
+            SectionVoxelSnapshot sec = validSections.get(i);
             float ox = (float)nodeBounds.minX() + sec.localSectionX() * (float)SECTION_SIZE;
             float oy = (float)nodeBounds.minY() + sec.localSectionY() * (float)SECTION_SIZE;
             float oz = (float)nodeBounds.minZ() + sec.localSectionZ() * (float)SECTION_SIZE;

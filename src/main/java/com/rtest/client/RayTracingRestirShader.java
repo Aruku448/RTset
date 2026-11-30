@@ -42,6 +42,8 @@ final class RayTracingRestirShader {
             vec3 prefixDynamicSpecular;
             vec3 mediumAbsorption;
             bool insideMedium;
+            vec4 mediumStack[4];
+            int mediumDepth;
             vec3 radiance;
             vec3 specularRadiance;
             vec3 directDiffuseRadiance;

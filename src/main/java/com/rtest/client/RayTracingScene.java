@@ -68,6 +68,7 @@ public final class RayTracingScene {
             final float[] vertices;
             final float[] materialData;
             final int triangleCount;
+            final int opaqueTriangleCount;
             final int vertexFingerprint;
             final int materialFingerprint;
             final boolean opaqueTerrain;
@@ -131,9 +132,10 @@ public final class RayTracingScene {
                 // exchanging the second and third vertices.
                 SectionTraits traits = copiedMaterialData.length > 0
                     ? alignTriangleWinding(copiedVertices, copiedMaterialData)
-                    : new SectionTraits(true, new int[0]);
+                    : new SectionTraits(true, new int[0], 0);
                 this.opaqueTerrain = traits.opaqueTerrain();
                 this.emissiveTriangles = traits.emissiveTriangles();
+                this.opaqueTriangleCount = traits.opaqueTriangleCount();
                 this.cachedEmitters = RayTracingLightTree.extractSectionEmitters(
                     copiedVertices, copiedMaterialData, this.emissiveTriangles);
                 this.vertices = copiedVertices;
@@ -162,7 +164,7 @@ public final class RayTracingScene {
             }
 
             private SectionGeometry(int originX, int originY, int originZ, float[] vertices,
-                                    boolean opaqueTerrain, int[] emissiveTriangles,
+                                    boolean opaqueTerrain, int opaqueTriangleCount, int[] emissiveTriangles,
                                     RayTracingLightTree.SectionEmitters cachedEmitters,
                                     RayTracingTerrainLod.NodeKey terrainNodeKey,
                                     int[] compactMaterialData, boolean coarseCompact) {
@@ -172,6 +174,7 @@ public final class RayTracingScene {
                 this.vertices = vertices;
                 this.materialData = new float[0];
                 this.triangleCount = vertices.length / 9;
+                this.opaqueTriangleCount = opaqueTriangleCount;
                 this.vertexFingerprint = java.util.Arrays.hashCode(vertices);
                 this.materialFingerprint = java.util.Arrays.hashCode(compactMaterialData);
                 this.opaqueTerrain = opaqueTerrain;
@@ -210,7 +213,45 @@ public final class RayTracingScene {
                         Math.floorDiv(originZ, RayTracingTerrainLod.SECTION_SIZE)));
             }
 
+            static boolean isHardwareOpaqueTriangle(float[] materialData, int materialOffset) {
+                return materialData[materialOffset + 14] <= 0.5F
+                    && materialData[materialOffset + 23] <= 1.0F
+                    && materialData[materialOffset + 27] <= 1.001F;
+            }
+
+            private static int partitionOpaqueTriangles(float[] vertices, float[] materialData) {
+                int triangleCount = vertices.length / 9;
+                int writeOpaque = 0;
+                for (int triangle = 0; triangle < triangleCount; triangle++) {
+                    if (isHardwareOpaqueTriangle(materialData, triangle * FLOATS_PER_TRIANGLE_MATERIAL)) {
+                        if (triangle != writeOpaque) {
+                            swapTriangle(vertices, materialData, triangle, writeOpaque);
+                        }
+                        writeOpaque++;
+                    }
+                }
+                return writeOpaque;
+            }
+
+            private static void swapTriangle(float[] vertices, float[] materialData, int first, int second) {
+                int v1 = first * 9;
+                int v2 = second * 9;
+                for (int i = 0; i < 9; i++) {
+                    float tmp = vertices[v1 + i];
+                    vertices[v1 + i] = vertices[v2 + i];
+                    vertices[v2 + i] = tmp;
+                }
+                int m1 = first * FLOATS_PER_TRIANGLE_MATERIAL;
+                int m2 = second * FLOATS_PER_TRIANGLE_MATERIAL;
+                for (int i = 0; i < FLOATS_PER_TRIANGLE_MATERIAL; i++) {
+                    float tmp = materialData[m1 + i];
+                    materialData[m1 + i] = materialData[m2 + i];
+                    materialData[m2 + i] = tmp;
+                }
+            }
+
             private static SectionTraits alignTriangleWinding(float[] vertices, float[] materialData) {
+                int opaqueTriangleCount = partitionOpaqueTriangles(vertices, materialData);
                 int triangleCount = vertices.length / 9;
                 boolean opaque = true;
                 IntAccumulator emissive = new IntAccumulator();
@@ -267,11 +308,15 @@ public final class RayTracingScene {
                         materialData[second] = swapped;
                     }
                 }
-                return new SectionTraits(triangleCount > 0 && opaque, emissive.toArray());
+                return new SectionTraits(triangleCount > 0 && opaque, emissive.toArray(), opaqueTriangleCount);
             }
 
             public int triangleCount() {
                 return this.triangleCount;
+            }
+
+            public int opaqueTriangleCount() {
+                return this.opaqueTriangleCount;
             }
 
             static SectionGeometry coarse(RayTracingTerrainLod.Node node) {
@@ -320,13 +365,34 @@ public final class RayTracingScene {
                     int regionOz = Math.floorDiv(rKey.z(), keyScale) * regionSizeBlocks;
                     int totalV = 0;
                     int totalEmissive = 0;
+                    int totalOpaque = 0;
                     boolean allOpaque = true;
                     boolean allCoarse = regionNodeLevel >= 1;
-                    for (SectionGeometry s : group) {
+                    int[] childOpaqueCounts = new int[group.size()];
+                    byte[] childEmitterModes = new byte[group.size()]; // 0=none/opaque-only, 1=non-opaque-only, 2=mixed
+                    for (int gIdx = 0; gIdx < group.size(); gIdx++) {
+                        SectionGeometry s = group.get(gIdx);
                         totalV += s.vertices.length;
                         totalEmissive += s.emissiveTriangles.length;
                         allOpaque &= s.opaqueTerrain;
                         allCoarse &= s.coarseCompact;
+                        boolean hasOpaqueEmitter = false;
+                        boolean hasNonOpaqueEmitter = false;
+                        for (int tri : s.emissiveTriangles) {
+                            if (tri < s.opaqueTriangleCount) {
+                                hasOpaqueEmitter = true;
+                            } else {
+                                hasNonOpaqueEmitter = true;
+                            }
+                        }
+                        if (hasOpaqueEmitter && hasNonOpaqueEmitter) {
+                            childOpaqueCounts[gIdx] = 0;
+                            childEmitterModes[gIdx] = 2;
+                        } else {
+                            childOpaqueCounts[gIdx] = s.opaqueTriangleCount;
+                            childEmitterModes[gIdx] = hasNonOpaqueEmitter ? (byte)1 : (byte)0;
+                        }
+                        totalOpaque += childOpaqueCounts[gIdx];
                     }
                     int stride = allCoarse ? MaterialPalette.COARSE_GPU_INTS_PER_TRIANGLE : MaterialPalette.GPU_INTS_PER_TRIANGLE;
                     int[] compactMats = new int[(totalV / 9) * stride];
@@ -337,10 +403,9 @@ public final class RayTracingScene {
                     float[] dyArr = new float[group.size()];
                     float[] dzArr = new float[group.size()];
                     int[] triOffsets = new int[group.size()];
-                    int vo = 0;
-                    int co = 0;
+                    int opaqueTriBase = 0;
+                    int nonOpaqueTriBase = totalOpaque;
                     int eo = 0;
-                    int triBase = 0;
                     for (int gIdx = 0; gIdx < group.size(); gIdx++) {
                         SectionGeometry s = group.get(gIdx);
                         float dx = s.originX - regionOx;
@@ -349,34 +414,66 @@ public final class RayTracingScene {
                         dxArr[gIdx] = dx;
                         dyArr[gIdx] = dy;
                         dzArr[gIdx] = dz;
-                        triOffsets[gIdx] = triBase;
+                        int childOpaque = childOpaqueCounts[gIdx];
+                        int childNonOpaque = s.triangleCount - childOpaque;
+                        int emitterOffset = switch (childEmitterModes[gIdx]) {
+                            case 2 -> nonOpaqueTriBase;
+                            case 1 -> nonOpaqueTriBase - childOpaque;
+                            default -> opaqueTriBase;
+                        };
+                        triOffsets[gIdx] = emitterOffset;
                         childEmitters.add(s.cachedEmitters);
                         float[] sv = s.vertices;
-                        for (int i = 0; i < sv.length; i += 3) {
-                            verts[vo + i] = sv[i] + dx;
-                            verts[vo + i + 1] = sv[i + 1] + dy;
-                            verts[vo + i + 2] = sv[i + 2] + dz;
+                        int opaqueFloats = childOpaque * 9;
+                        if (opaqueFloats > 0) {
+                            int dstVo = opaqueTriBase * 9;
+                            for (int i = 0; i < opaqueFloats; i += 3) {
+                                verts[dstVo + i] = sv[i] + dx;
+                                verts[dstVo + i + 1] = sv[i + 1] + dy;
+                                verts[dstVo + i + 2] = sv[i + 2] + dz;
+                            }
                         }
-                        vo += sv.length;
+                        int nonOpaqueFloats = childNonOpaque * 9;
+                        if (nonOpaqueFloats > 0) {
+                            int dstVo = nonOpaqueTriBase * 9;
+                            for (int i = 0; i < nonOpaqueFloats; i += 3) {
+                                verts[dstVo + i] = sv[opaqueFloats + i] + dx;
+                                verts[dstVo + i + 1] = sv[opaqueFloats + i + 1] + dy;
+                                verts[dstVo + i + 2] = sv[opaqueFloats + i + 2] + dz;
+                            }
+                        }
                         if (allCoarse || !s.coarseCompact) {
                             int[] sc = s.compactMaterialData();
-                            System.arraycopy(sc, 0, compactMats, co, sc.length);
-                            co += sc.length;
+                            if (childOpaque > 0) {
+                                System.arraycopy(sc, 0, compactMats, opaqueTriBase * stride, childOpaque * stride);
+                            }
+                            if (childNonOpaque > 0) {
+                                System.arraycopy(sc, childOpaque * stride, compactMats, nonOpaqueTriBase * stride,
+                                    childNonOpaque * stride);
+                            }
                         } else {
-                            MaterialPalette.global().packTriangles(s.materialData, 0, s.triangleCount, compactMats, co);
-                            co += s.triangleCount * MaterialPalette.GPU_INTS_PER_TRIANGLE;
+                            if (childOpaque > 0) {
+                                MaterialPalette.global().packTriangles(s.materialData, 0, childOpaque,
+                                    compactMats, opaqueTriBase * stride);
+                            }
+                            if (childNonOpaque > 0) {
+                                MaterialPalette.global().packTriangles(s.materialData,
+                                    childOpaque * FLOATS_PER_TRIANGLE_MATERIAL, childNonOpaque,
+                                    compactMats, nonOpaqueTriBase * stride);
+                            }
                         }
                         for (int tri : s.emissiveTriangles) {
-                            mergedEmissive[eo++] = tri + triBase;
+                            mergedEmissive[eo++] = tri + emitterOffset;
                         }
-                        triBase += s.triangleCount;
+                        opaqueTriBase += childOpaque;
+                        nonOpaqueTriBase += childNonOpaque;
                     }
                     RayTracingLightTree.SectionEmitters mergedEmitters = totalEmissive > 0
                         ? RayTracingLightTree.mergeSectionEmitters(childEmitters, dxArr, dyArr, dzArr, triOffsets)
                         : RayTracingLightTree.SectionEmitters.EMPTY;
                     merged.add(new SectionGeometry(
                         regionOx, regionOy, regionOz, verts,
-                        allOpaque, mergedEmissive, mergedEmitters,
+                        allOpaque, totalOpaque, mergedEmissive, mergedEmitters,
                         rKey, compactMats, allCoarse));
                 }
                 return merged;
@@ -396,7 +493,7 @@ public final class RayTracingScene {
             }
         }
 
-        private record SectionTraits(boolean opaqueTerrain, int[] emissiveTriangles) {
+        private record SectionTraits(boolean opaqueTerrain, int[] emissiveTriangles, int opaqueTriangleCount) {
         }
 
         private static final class IntAccumulator {
@@ -601,8 +698,9 @@ public final class RayTracingScene {
             // with the instanceCustomIndex values even when a section is removed or replaced.
             if (buildLightTree) {
                 long lightTreeStart = System.nanoTime();
+                boolean bdaLightTree = Boolean.getBoolean("rtest.bdaLightTree");
                 this.lightTree = RayTracingLightTree.buildOrReuse(previousLightScene,
-                    this.sections, originX, originY, originZ, this.materialLayout);
+                    this.sections, originX, originY, originZ, this.materialLayout, bdaLightTree);
                 this.lightTreeBuildNanos = System.nanoTime() - lightTreeStart;
                 this.lightTreeReused = previousLightScene != null && this.lightTree == previousLightScene.lightTree;
             } else {

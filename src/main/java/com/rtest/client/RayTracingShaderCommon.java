@@ -223,13 +223,17 @@ final class RayTracingShaderCommon {
                 out float textureAo,
                 out bool hasAuthoredEmission,
                 out bool hasNormal,
-                out bool hasSpecular
+                out bool hasSpecular,
+                out vec3 predefinedMetalF0,
+                out float sss
             ) {
                 hasNormal = false;
                 hasSpecular = false;
                 porosity = 0.0;
                 textureAo = 1.0;
                 hasAuthoredEmission = false;
+                predefinedMetalF0 = vec3(0.0);
+                sss = 0.0;
                 if (mapIndex == 0u || mapIndex > pbrData.values[0]) {
                     return;
                 }
@@ -296,7 +300,13 @@ final class RayTracingShaderCommon {
                         roughness = 1.0 - red;
                         metallic = green;
                         if (format == PBR_FORMAT_LAB) {
-                            if ((features & PBR_FEATURE_POROSITY) != 0u) porosity = blue;
+                            if ((features & PBR_FEATURE_POROSITY) != 0u) {
+                                porosity = blue;
+                                porosity = blueByte < 65u ? float(blueByte) / 64.0 : 0.0;
+                            }
+                            if (blueByte >= 65u) {
+                                sss = float(blueByte - 65u) / 190.0;
+                            }
                             if ((features & PBR_FEATURE_EMISSION) != 0u) {
                                 emission = alphaByte < 255u ? float(alphaByte) / 254.0 : 0.0;
                                 // The _s alpha channel is a complete per-texel mask.  Zero-valued
@@ -312,6 +322,8 @@ final class RayTracingShaderCommon {
                     if (format == PBR_FORMAT_LAB && (features & PBR_FEATURE_PREDEFINED_METAL) != 0u
                         && greenByte >= 230u && greenByte <= 237u) {
                         vec3 f0 = pbrPredefinedMetalF0(greenByte);
+                        predefinedMetalF0 = f0;
+                        metallic = 1.0;
                         reflectivity = dot(f0, vec3(0.2126, 0.7152, 0.0722));
                     } else {
                         reflectivity = 0.04 + 0.96 * metallic;
@@ -338,14 +350,17 @@ final class RayTracingShaderCommon {
             // Shared descriptor table for player, mob, armor, cape and other living-model textures.
             layout(set = 0, binding = 17) uniform sampler2D livingEntityTextures[64];
             layout(set = 0, binding = 18) uniform sampler2D itemAtlas;
-            vec4 samplePlayerSkin(vec2 uv, float slot) {
+            vec4 samplePlayerSkinLod(vec2 uv, float slot, float lod) {
                 // Item materials reuse the special-texture branch with optical.x=-1.0;
                 // keeping this path shared guarantees primary and shadow alpha tests agree.
                 if (slot < -0.5) {
-                    return textureLod(itemAtlas, uv, 0.0);
+                    return textureLod(itemAtlas, uv, lod);
                 }
                 uint index = min(uint(max(slot, 0.0) + 0.5), 63u);
-                return textureLod(livingEntityTextures[nonuniformEXT(index)], uv, 0.0);
+                return textureLod(livingEntityTextures[nonuniformEXT(index)], uv, lod);
+            }
+            vec4 samplePlayerSkin(vec2 uv, float slot) {
+                return samplePlayerSkinLod(uv, slot, 0.0);
             }
             ivec2 materialCutoutTexel(vec2 uv, ivec2 size) {
                 return clamp(ivec2(floor(uv * vec2(size))), ivec2(0), size - ivec2(1));

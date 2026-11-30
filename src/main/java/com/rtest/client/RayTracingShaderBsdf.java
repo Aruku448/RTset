@@ -212,5 +212,34 @@ final class RayTracingShaderBsdf {
                 vec3 halfLocal = normalize(vec3(alpha * projected.xy, max(projected.z, 0.0)));
                 return normalize(tangent * halfLocal.x + bitangent * halfLocal.y + normal * halfLocal.z);
             }
+            // Rough dielectric microfacet refraction via Heitz visible GGX normal sampling.
+            // Falls back to microfacet TIR reflection when Snell's law fails or stays above normal.
+            vec3 sampleGgxTransmission(vec3 normal, vec3 viewDirection, float roughness,
+                    float eta, vec2 sampleValue, out vec3 microfacetNormal, out bool isTir) {
+                microfacetNormal = sampleGgx(normal, viewDirection, roughness, sampleValue);
+                vec3 refracted = refract(-viewDirection, microfacetNormal, eta);
+                if (dot(refracted, refracted) > 1.0e-6 && dot(refracted, normal) < 0.0) {
+                    isTir = false;
+                    return normalize(refracted);
+                }
+                isTir = true;
+                return normalize(reflect(-viewDirection, microfacetNormal));
+            }
+            // LabPBR subsurface scattering: wrap diffuse + back-face transmitted scatter
+            // for thin leaves, snow, and skin (already divided by pi).
+            vec3 evaluateSubsurfaceResponse(vec3 normal, vec3 viewDirection, vec3 lightDirection,
+                    vec3 baseColor, float sss, float reflectivity) {
+                if (!(sss > 0.001)) return vec3(0.0);
+                float nDotL = dot(normal, lightDirection);
+                float wrap = 0.5 * sss;
+                float wrapDiffuse = max((nDotL + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0);
+                float wrapBoost = max(wrapDiffuse - max(nDotL, 0.0), 0.0);
+                float backCosine = max(-nDotL, 0.0);
+                vec3 backHalf = normalize(lightDirection + normal * 0.35);
+                float backScatter = pow(clamp(dot(viewDirection, -backHalf), 0.0, 1.0), 3.0);
+                float transmitted = backCosine * (0.25 + 0.55 * backScatter) * sss;
+                vec3 sssTint = baseColor * sqrt(max(baseColor, vec3(0.02)));
+                return sssTint * (1.0 - reflectivity) * ((wrapBoost * 0.65 + transmitted) / BSDF_PI);
+            }
             """;
 }

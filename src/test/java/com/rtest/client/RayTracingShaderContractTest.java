@@ -34,6 +34,18 @@ public final class RayTracingShaderContractTest {
                 Shaderc.shaderc_glsl_anyhit_shader);
             compile(compiler, options, "sky CDF miss", SkyImportanceShader.MISS, Shaderc.shaderc_glsl_miss_shader);
             compile(compiler, options, "sky CDF hit", SkyImportanceShader.HIT, Shaderc.shaderc_glsl_closesthit_shader);
+            compile(compiler, options, "world radiance cache maintenance",
+                WorldRadianceCache.computeMaintenanceShader(0, 0), Shaderc.shaderc_glsl_compute_shader);
+            compile(compiler, options, "world radiance cache query+accumulate",
+                "#version 460\nlayout(local_size_x = 64) in;\n"
+                    + WorldRadianceCache.glslFunctions(0, 0)
+                    + "void main() {\n"
+                    + "    vec3 c;\n"
+                    + "    if (!worldRadianceCacheQuery(vec3(1.0), vec3(0.0, 1.0, 0.0), 1u, 7u, vec3(0.5), vec3(1.0), c)) {\n"
+                    + "        worldRadianceCacheAccumulate(vec3(1.0), vec3(0.0, 1.0, 0.0), 1u, 7u, vec3(1.0));\n"
+                    + "    }\n"
+                    + "}\n",
+                Shaderc.shaderc_glsl_compute_shader);
             assertRayBudgetContract();
             assertTemporalEnvironmentContract();
             assertPbrMaterialContract();
@@ -171,7 +183,7 @@ public final class RayTracingShaderContractTest {
         require(RayTracingShaders.SHADOW_ANY_HIT_SHADER,
             "shadowDynamicOccluder = 1u;");
         require(shader, "primaryDynamicShadow = primaryDynamicShadow || areaDirect.dynamicOccluder;");
-        require(shader, "primaryDynamicShadow = primaryDynamicShadow || sunDynamicOccluder || moonDynamicOccluder;");
+        require(shader, "primaryDynamicShadow = primaryDynamicShadow || sunDynamicOccluder || moonDynamicOccluder || flashlightHit;");
         require(shader, "layout(set = 0, binding = 20, rgba16f) uniform writeonly image2D nrdMaterial;");
         require(RayTracingShaders.ANY_HIT_SHADER, "ignoreIntersectionEXT;");
         require(shader, "layout(set = 0, binding = 21, rgba16f) uniform writeonly image2D nrdDirectDiffuse;");
@@ -189,8 +201,10 @@ public final class RayTracingShaderContractTest {
         require(shader, "vec3 nrdDiffuseRadiance = filteredDiffuseRadiance;");
         require(shader, "vec3 nrdSpecularRadiance = directSpecularRadiance");
         require(shader, "+ specularRadiance + transmissionRadiance");
-        require(shader, "directDiffuseRadiance += throughput * (sunDiffuseContribution + moonDiffuseContribution\n                    + skyDirectDiffuseContribution);");
-        require(shader, "directSpecularRadiance += throughput * (sunSpecularContribution + moonSpecularContribution\n                    + skyDirectSpecularContribution);");
+        require(shader, "directDiffuseRadiance += throughput * (sunDiffuseContribution + moonDiffuseContribution");
+        require(shader, "+ flashlightDiffuseContribution + skyDirectDiffuseContribution);");
+        require(shader, "directSpecularRadiance += throughput * (sunSpecularContribution + moonSpecularContribution");
+        require(shader, "+ flashlightSpecularContribution + skyDirectSpecularContribution);");
         require(shader, "areaDirectDiffuseRadiance += throughput * areaDirect.diffuse;");
         require(shader, "areaDirectSpecularRadiance += throughput * areaDirect.specular;");
         require(shader, "vec4(directAovRadiance, primaryDynamicShadow ? 1.0 : 0.0)");
@@ -398,7 +412,8 @@ public final class RayTracingShaderContractTest {
         require(RayTracingShaders.RAYGEN_SHADER, "+ directSpecularContribution + emissiveContribution);");
         require(RayTracingShaders.RAYGEN_SHADER, "emissionRadiance += throughput * emissiveContribution;");
         require(RayTracingShaders.RAYGEN_SHADER, "indirectDiffuseRadiance += localRadiance * primaryDiffuseShare;");
-        require(RayTracingShaders.RAYGEN_SHADER, "directSpecularRadiance += throughput * (sunSpecularContribution + moonSpecularContribution\n                    + skyDirectSpecularContribution);");
+        require(RayTracingShaders.RAYGEN_SHADER, "directSpecularRadiance += throughput * (sunSpecularContribution + moonSpecularContribution");
+        require(RayTracingShaders.RAYGEN_SHADER, "+ flashlightSpecularContribution + skyDirectSpecularContribution);");
         require(RayTracingShaders.RAYGEN_SHADER, "specularRadiance += localRadiance * (vec3(1.0) - primaryDiffuseShare);");
         require(RayTracingShaders.RAYGEN_SHADER,
             "if (bounce == 0) {\n            // Only directly visible emission is deterministic and bypasses NRD.\n            emissionRadiance += throughput * emissiveContribution;");

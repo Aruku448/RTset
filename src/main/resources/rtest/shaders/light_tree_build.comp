@@ -4,17 +4,87 @@ layout(set = 0, binding = 0, std430) buffer LightData { uint values[]; } tree;
 layout(push_constant) uniform Build { uint first; uint count; uint fused; } build;
 shared vec4 topMinimumPower[255];
 shared vec4 topMaximum[255];
+shared uint topCone[255];
+const uint FULL_SPHERE_CONE = 0xff000000u;
+const float CONE_PI = 3.14159265359;
 float readFloat(uint offset) { return uintBitsToFloat(tree.values[offset]); }
+uint packCone(vec3 n, float thetaO) {
+    if (isnan(thetaO) || isinf(thetaO) || thetaO >= CONE_PI) return FULL_SPHERE_CONE;
+    uint qt = uint(ceil(clamp(max(thetaO, 0.0) / CONE_PI, 0.0, 1.0) * 255.0));
+    if (qt >= 255u) return FULL_SPHERE_CONE;
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    if (!(l1 > 1.0e-8) || isinf(l1)) return FULL_SPHERE_CONE;
+    vec2 p = n.xy / l1;
+    if (n.z < 0.0) {
+        p = vec2(
+            (1.0 - abs(p.y)) * (p.x >= 0.0 ? 1.0 : -1.0),
+            (1.0 - abs(p.x)) * (p.y >= 0.0 ? 1.0 : -1.0));
+    }
+    uint qx = min(uint(floor(clamp(p.x * 0.5 + 0.5, 0.0, 1.0) * 4095.0 + 0.5)), 4095u);
+    uint qy = min(uint(floor(clamp(p.y * 0.5 + 0.5, 0.0, 1.0) * 4095.0 + 0.5)), 4095u);
+    return qx | (qy << 12u) | (qt << 24u);
+}
+vec4 unpackCone(uint packed) {
+    uint qt = (packed >> 24u) & 0xffu;
+    if (qt >= 255u) return vec4(0.0, 1.0, 0.0, CONE_PI);
+    float thetaO = float(qt) * (CONE_PI / 255.0);
+    float qx = float(packed & 0xfffu);
+    float qy = float((packed >> 12u) & 0xfffu);
+    vec2 p = vec2((qx / 4095.0) * 2.0 - 1.0, (qy / 4095.0) * 2.0 - 1.0);
+    float pz = 1.0 - abs(p.x) - abs(p.y);
+    if (pz < 0.0) {
+        p = vec2(
+            (1.0 - abs(p.y)) * (p.x >= 0.0 ? 1.0 : -1.0),
+            (1.0 - abs(p.x)) * (p.y >= 0.0 ? 1.0 : -1.0));
+    }
+    vec3 v = vec3(p, pz);
+    float len = length(v);
+    return len > 1.0e-8 ? vec4(v / len, thetaO) : vec4(0.0, 1.0, 0.0, CONE_PI);
+}
+uint mergeCones(uint packedA, uint packedB) {
+    uint qtA = (packedA >> 24u) & 0xffu;
+    uint qtB = (packedB >> 24u) & 0xffu;
+    if (qtA >= 255u || qtB >= 255u) return FULL_SPHERE_CONE;
+    if (packedA == packedB) return packedA;
+    uint pa = qtA >= qtB ? packedA : packedB;
+    uint pb = qtA >= qtB ? packedB : packedA;
+    vec4 ca = unpackCone(pa);
+    vec4 cb = unpackCone(pb);
+    float cosD = clamp(dot(ca.xyz, cb.xyz), -1.0, 1.0);
+    float thetaD = acos(cosD);
+    if (min(thetaD + cb.w, CONE_PI) <= ca.w) return pa;
+    float thetaO = (ca.w + thetaD + cb.w) * 0.5;
+    if (thetaO >= CONE_PI) return FULL_SPHERE_CONE;
+    float thetaR = thetaO - ca.w;
+    vec3 ortho = cb.xyz - ca.xyz * cosD;
+    float olen = length(ortho);
+    vec3 u;
+    if (olen > 1.0e-6) {
+        u = ortho / olen;
+    } else {
+        vec3 perp = abs(ca.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+        vec3 c = cross(ca.xyz, perp);
+        float clen = length(c);
+        if (!(clen > 1.0e-8)) return FULL_SPHERE_CONE;
+        u = c / clen;
+    }
+    vec3 m = ca.xyz * cos(thetaR) + u * sin(thetaR);
+    float mlen = length(m);
+    if (!(mlen > 1.0e-8)) return FULL_SPHERE_CONE;
+    return packCone(m / mlen, thetaO);
+}
 void buildNode(uint n, uint node) {
         uint b = 8u + node * 8u;
         vec3 lo, hi;
         float power;
+        uint cone;
         if (node >= n - 1u) {
             uint packed = node - (n - 1u);
             uint e = tree.values[4] + packed * 16u;
             lo = vec3(readFloat(e), readFloat(e+1u), readFloat(e+2u));
             hi = vec3(readFloat(e+4u), readFloat(e+5u), readFloat(e+6u));
             power = readFloat(e+3u);
+            cone = tree.values[tree.values[7] + n + packed];
             tree.values[tree.values[2]+node] = packed | 0x80000000u;
             tree.values[tree.values[7]+packed] = node;
         } else {
@@ -24,25 +94,28 @@ void buildNode(uint n, uint node) {
                 lo = min(topMinimumPower[left].xyz, topMinimumPower[right].xyz);
                 hi = max(topMaximum[left].xyz, topMaximum[right].xyz);
                 power = topMinimumPower[left].w + topMinimumPower[right].w;
+                cone = mergeCones(topCone[left], topCone[right]);
             } else {
                 lo = min(vec3(readFloat(l), readFloat(l+1u), readFloat(l+2u)),
                          vec3(readFloat(r), readFloat(r+1u), readFloat(r+2u)));
                 hi = max(vec3(readFloat(l+4u), readFloat(l+5u), readFloat(l+6u)),
                          vec3(readFloat(r+4u), readFloat(r+5u), readFloat(r+6u)));
                 power = readFloat(l+3u) + readFloat(r+3u);
+                cone = mergeCones(tree.values[l+7u], tree.values[r+7u]);
             }
             tree.values[tree.values[2]+node] = left;
         }
         if (build.fused != 0u) {
             topMinimumPower[node] = vec4(lo, power);
             topMaximum[node] = vec4(hi, 0.0);
+            topCone[node] = cone;
         }
         for (uint a=0u; a<3u; a++) {
             tree.values[b+a] = floatBitsToUint(lo[a]);
             tree.values[b+4u+a] = floatBitsToUint(hi[a]);
         }
         tree.values[b+3u] = floatBitsToUint(power);
-        tree.values[b+7u] = floatBitsToUint(0.25);
+        tree.values[b+7u] = cone;
         tree.values[tree.values[3]+node] = node == 0u ? 0xffffffffu : (node-1u)/2u;
 }
 void main() {

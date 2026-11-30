@@ -95,6 +95,72 @@ public final class VulkanResourceLifecycleTest {
         if (!rejectedUnalignedInstances) {
             throw new AssertionError("AS validation must enforce 16-byte TLAS instance alignment");
         }
+
+        // P0: Verify chunked VkBufferCopy recording handles >4000 regions without overflowing MemoryStack.
+        java.util.List<long[]> largeRegions = new java.util.ArrayList<>(5000);
+        for (int i = 0; i < 5000; i++) {
+            largeRegions.add(new long[] {(long)i * 64L, (long)i * 128L, 64L});
+        }
+        int[] verifiedCount = {0};
+        int copyBatches = RayTracingVulkanPass.SectionMaterialCache.forEachBufferCopyBatch(
+            largeRegions,
+            RayTracingVulkanPass.SectionMaterialCache.MAX_BUFFER_COPIES_PER_BATCH,
+            vkRegions -> {
+                if (vkRegions.remaining() <= 0
+                    || vkRegions.remaining() > RayTracingVulkanPass.SectionMaterialCache.MAX_BUFFER_COPIES_PER_BATCH) {
+                    throw new AssertionError("Unexpected VkBufferCopy batch size: " + vkRegions.remaining());
+                }
+                for (int i = 0; i < vkRegions.remaining(); i++) {
+                    int idx = verifiedCount[0]++;
+                    var copy = vkRegions.get(i);
+                    if (copy.srcOffset() != (long)idx * 64L || copy.dstOffset() != (long)idx * 128L
+                        || copy.size() != 64L) {
+                        throw new AssertionError("Chunked VkBufferCopy mismatch at index " + idx);
+                    }
+                }
+            });
+        int expectedBatches = (5000 + RayTracingVulkanPass.SectionMaterialCache.MAX_BUFFER_COPIES_PER_BATCH - 1)
+            / RayTracingVulkanPass.SectionMaterialCache.MAX_BUFFER_COPIES_PER_BATCH;
+        if (copyBatches != expectedBatches || verifiedCount[0] != 5000) {
+            throw new AssertionError("Chunked VkBufferCopy coverage mismatch: batches=" + copyBatches
+                + ", verified=" + verifiedCount[0]);
+        }
+
+        // P1a: Verify SectionGeometry partitions opaque triangles before cutout/transmissive triangles.
+        int triCount = 5;
+        int matStride = RayTracingDynamicInstances.MATERIAL_FLOATS_PER_TRIANGLE;
+        float[] mixedVerts = new float[triCount * 9];
+        float[] mixedMats = new float[triCount * matStride];
+        for (int t = 0; t < triCount; t++) {
+            int vo = t * 9;
+            mixedVerts[vo] = t; mixedVerts[vo + 1] = 0; mixedVerts[vo + 2] = 0;
+            mixedVerts[vo + 3] = t + 1; mixedVerts[vo + 4] = 0; mixedVerts[vo + 5] = 0;
+            mixedVerts[vo + 6] = t; mixedVerts[vo + 7] = 1; mixedVerts[vo + 8] = 0;
+            int mo = t * matStride;
+            mixedMats[mo + 3] = 1.0F; // alpha
+            mixedMats[mo + 6] = 1.0F; // normal z
+            mixedMats[mo + 27] = 1.0F; // IOR
+        }
+        // t=0: cutout, t=1: opaque emissive, t=2: transmissive (surface.w > 1), t=3: opaque, t=4: transmissive (IOR > 1.001)
+        mixedMats[0 * matStride + 14] = 1.0F;
+        mixedMats[1 * matStride + 22] = 5.0F;
+        mixedMats[2 * matStride + 23] = 1.5F;
+        mixedMats[4 * matStride + 27] = 1.5F;
+        RayTracingScene.SceneGeometry.SectionGeometry partitioned =
+            RayTracingScene.SceneGeometry.SectionGeometry.createFromMesh(0, 0, 0, mixedVerts, mixedMats);
+        if (partitioned.opaqueTriangleCount() != 2) {
+            throw new AssertionError("Expected 2 opaque triangles, got " + partitioned.opaqueTriangleCount());
+        }
+        for (int t = 0; t < triCount; t++) {
+            boolean isOpq = RayTracingScene.SceneGeometry.SectionGeometry.isHardwareOpaqueTriangle(
+                partitioned.materialData, t * matStride);
+            if (isOpq != (t < partitioned.opaqueTriangleCount())) {
+                throw new AssertionError("Partition invariant violated at triangle " + t);
+            }
+        }
+        if (partitioned.emissiveTriangles.length != 1 || partitioned.emissiveTriangles[0] >= partitioned.opaqueTriangleCount()) {
+            throw new AssertionError("Opaque emissive triangle must remain indexed inside opaque prefix");
+        }
         String pass = source("src/main/java/com/rtest/client/RayTracingVulkanPass.java");
         String dynamicInstances = source("src/main/java/com/rtest/client/RayTracingDynamicInstances.java");
         String resourceMatch = pass.substring(pass.indexOf("boolean matches("), pass.indexOf("boolean usesGeometry("));
@@ -130,6 +196,11 @@ public final class VulkanResourceLifecycleTest {
         require(pass, "updateTerrainTraversalBufferDescriptors(nextTerrainNodeMetadata, nextTerrainBlasAddresses)");
         reject(resourceMatch, "this.geometry == geometry");
         require(pass, "Attempted to build a closed acceleration structure resource");
+        require(pass, "forEachBufferCopyBatch(");
+        require(pass, "recordStaticBlasBatches(");
+        require(pass, "compactStaticBlasesAndFinishTlas(");
+        require(pass, "section.releaseVertexBuffer();");
+        require(pass, "VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR");
         require(dynamicInstances, "DynamicCachedBlas replace(VulkanDevice device");
         require(dynamicInstances, "dynamicBlasCache.replace(device, key, dynamicMesh)");
         // Multi-frame animation throttling was reverted; changed geometry updates every frame.

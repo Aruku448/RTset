@@ -105,10 +105,10 @@ final class RayTracingShaderStages {
             #define pathDynamicSlot pathPayload.dynamicSlot
             #define pathEmitterIndex pathPayload.emitterIndex
             void main() {
-                uint triangleIndex = uint(gl_InstanceCustomIndexEXT) + uint(gl_PrimitiveID);
                 uint chDynamicStart = uint(max(camera.dynamicParameters.x, 0.0) + 0.5);
                 uint chStaticEnd = chDynamicStart > RTEST_DYN_PLACEHOLDER_OFFSET
                     ? chDynamicStart - RTEST_DYN_PLACEHOLDER_OFFSET : 0u;
+                uint chLocalTri = uint(gl_PrimitiveID);
                 bool chIsCoarse = false;
                 vec4 tint;
                 vec4 pal0;
@@ -119,12 +119,16 @@ final class RayTracingShaderStages {
                 vec4 optical;
                 if (uint(gl_InstanceCustomIndexEXT) < chStaticEnd) {
                     uint64_t chRawAddr = sectionMaterialAddresses.addrs[uint(gl_InstanceID)];
-                    MaterialRef matRef = MaterialRef(chRawAddr & ~1ul);
+                    uint64_t chBaseAddr = chRawAddr & ~1ul;
+                    if (gl_GeometryIndexEXT != 0) {
+                        chLocalTri += MaterialRef(chBaseAddr - 16ul).entries[0].x;
+                    }
+                    MaterialRef matRef = MaterialRef(chBaseAddr);
                     uvec4 mat0;
                     uvec4 mat1;
                     if ((chRawAddr & 1ul) != 0ul) {
                         chIsCoarse = true;
-                        uvec4 cmat = matRef.entries[uint(gl_PrimitiveID)];
+                        uvec4 cmat = matRef.entries[chLocalTri];
                         vec2 c0 = unpackUnorm2x16(cmat.x);
                         vec2 c1 = unpackUnorm2x16(cmat.y);
                         vec2 c2 = unpackUnorm2x16(cmat.z);
@@ -133,7 +137,7 @@ final class RayTracingShaderStages {
                         mat1 = uvec4(floatBitsToUint(c2.x), floatBitsToUint(c2.y),
                                      materialPalette.entries[cmat.w * 5u + 4u].z, cmat.w);
                     } else {
-                        uint localBase = uint(gl_PrimitiveID) * 2u;
+                        uint localBase = chLocalTri * 2u;
                         mat0 = matRef.entries[localBase];
                         mat1 = matRef.entries[localBase + 1u];
                     }
@@ -159,6 +163,7 @@ final class RayTracingShaderStages {
                     surface = materials.entries[dynBase + 5u];
                     optical = materials.entries[dynBase + 6u];
                 }
+                uint triangleIndex = uint(gl_InstanceCustomIndexEXT) + chLocalTri;
                 vec3 rawGeometricNormal = pal0.xyz;
                 float geometricNormalLength2 = dot(rawGeometricNormal, rawGeometricNormal);
                 vec3 geometricNormal = geometricNormalLength2 > 1.0e-12
@@ -166,13 +171,23 @@ final class RayTracingShaderStages {
                     ? rawGeometricNormal * inversesqrt(geometricNormalLength2)
                     : -normalize(gl_WorldRayDirectionEXT);
                 vec3 normal = geometricNormal;
+                // Lightweight Ray Cones LOD without changing PathPayload ABI.
+                vec3 rayOriginDelta = gl_WorldRayOriginEXT - camera.origin.xyz;
+                float originDistSq = dot(rayOriginDelta, rayOriginDelta);
+                bool secondaryBounce = originDistSq > 1.0e-4;
+                float pixelSpreadAngle = 2.0 * abs(camera.parameters.x) / max(float(gl_LaunchSizeEXT.y), 1.0);
+                float baseConeWidth = secondaryBounce ? sqrt(originDistSq) * pixelSpreadAngle : 0.0;
+                float coneWidth = baseConeWidth + max(gl_HitTEXT, 0.0) * pixelSpreadAngle * (secondaryBounce ? 1.5 : 1.0);
+                float grazingDenom = max(abs(dot(geometricNormal, gl_WorldRayDirectionEXT)), 0.12);
+                float texelFootprint = coneWidth * 16.0 / grazingDenom;
+                float atlasLod = clamp(log2(max(texelFootprint, 1.0)), 0.0, 3.0);
                 vec2 uv = uv01.xy * (1.0 - barycentrics.x - barycentrics.y)
                     + uv01.zw * barycentrics.x
                     + uv2.xy * barycentrics.y;
                 if (uv2.z > 1.5 && uv2.z < 2.5) uv = fract(uv);
                 vec2 chUndisplacedUv = uv;
                 uint pbrMapIndex = uint(max(lighting.w, 0.0) + 0.5);
-                if (!chIsCoarse && abs(pal0.w) <= 0.5) {
+                if (!chIsCoarse && abs(pal0.w) <= 0.5 && atlasLod <= 1.5) {
                     uv = pbrParallaxUv(pbrMapIndex, uv, normal, lighting.x, lighting.z,
                         gl_WorldRayDirectionEXT, uv2.w > 1.5);
                 }
@@ -187,9 +202,11 @@ final class RayTracingShaderStages {
                 bool pbrHasAuthoredEmission;
                 bool pbrHasNormal;
                 bool pbrHasSpecular;
+                vec3 pbrPredefinedMetalF0;
+                float pbrSss;
                 samplePbr(pbrMapIndex, uv, tangentNormal, pbrRoughness, pbrMetallic,
                     pbrReflectivity, pbrEmission, pbrPorosity, pbrTextureAo, pbrHasAuthoredEmission,
-                    pbrHasNormal, pbrHasSpecular);
+                    pbrHasNormal, pbrHasSpecular, pbrPredefinedMetalF0, pbrSss);
                 if (pbrHasNormal) {
                     normal = pbrWorldNormal(normal, tangentNormal, lighting.x, lighting.z);
                 }
@@ -226,10 +243,10 @@ final class RayTracingShaderStages {
                 }
                 vec4 textureSample = uv2.w > 1.5
                     ? (uv2.z > 0.5 ? samplePlayerSkinCutout(uv, optical.x)
-                        : samplePlayerSkin(uv, optical.x))
+                        : samplePlayerSkinLod(uv, optical.x, atlasLod))
                     : (uv2.z > 0.5
                         ? texelFetch(blockAtlas, materialCutoutTexel(uv, textureSize(blockAtlas, 0)), 0)
-                        : textureLod(blockAtlas, uv, 0.0));
+                        : textureLod(blockAtlas, uv, atlasLod));
                 if (uv2.w > 0.5 && uv2.w <= 1.5 && uv2.z > 0.5 && uv2.z <= 1.5 && textureSample.a < 0.5) {
                     vec2 safeUv = chUndisplacedUv;
                     vec2 triMinUv = min(min(uv01.xy, uv01.zw), uv2.xy);
@@ -244,6 +261,9 @@ final class RayTracingShaderStages {
                     ? materialLinearSrgbToWorking(materialDecodeSrgb(textureSample.rgb)
                         * materialDecodeSrgb(tint.rgb))
                     : tint.rgb;
+                if (pbrHasSpecular && any(greaterThan(pbrPredefinedMetalF0, vec3(0.0)))) {
+                    baseColor = materialLinearSrgbToWorking(pbrPredefinedMetalF0);
+                }
                 if (pbrHasNormal && pbrTextureAo < 0.9999) {
                     baseColor *= pow(max(pbrTextureAo, 0.0), 1.0 / 2.2);
                 }
@@ -348,6 +368,9 @@ final class RayTracingShaderStages {
                     transmissiveMaterial ? transmissionSide : -pal0.w);
                 // x = IOR; yzw = per-channel Beer-Lambert absorption coefficients.
                 pathOpticalLighting = vec4(optical.w, uv2.w > 1.5 ? vec3(0.0) : optical.xyz);
+                if (!transmissiveMaterial) {
+                    pathOpticalLighting.y = clamp(pbrSss, 0.0, 1.0);
+                }
                 pathEmitterIndex = 0xffffffffu;
                 uint sectionCount = lightData.values[1];
                 if (surface.z > 0.0 && sectionCount > 0u) {
@@ -487,11 +510,16 @@ final class RayTracingShaderStages {
                 vec4 optical;
                 if (ahIsStatic) {
                     uint64_t ahRawAddr = sectionMaterialAddresses.addrs[uint(gl_InstanceID)];
-                    MaterialRef ahMatRef = MaterialRef(ahRawAddr & ~1ul);
+                    uint64_t ahBaseAddr = ahRawAddr & ~1ul;
+                    uint ahLocalTri = uint(gl_PrimitiveID);
+                    if (gl_GeometryIndexEXT != 0) {
+                        ahLocalTri += MaterialRef(ahBaseAddr - 16ul).entries[0].x;
+                    }
+                    MaterialRef ahMatRef = MaterialRef(ahBaseAddr);
                     uvec4 mat0;
                     uvec4 mat1;
                     if ((ahRawAddr & 1ul) != 0ul) {
-                        uvec4 cmat = ahMatRef.entries[uint(gl_PrimitiveID)];
+                        uvec4 cmat = ahMatRef.entries[ahLocalTri];
                         vec2 c0 = unpackUnorm2x16(cmat.x);
                         vec2 c1 = unpackUnorm2x16(cmat.y);
                         vec2 c2 = unpackUnorm2x16(cmat.z);
@@ -500,7 +528,7 @@ final class RayTracingShaderStages {
                         mat1 = uvec4(floatBitsToUint(c2.x), floatBitsToUint(c2.y),
                                      materialPalette.entries[cmat.w * 5u + 4u].z, cmat.w);
                     } else {
-                        uint ahLocalBase = uint(gl_PrimitiveID) * 2u;
+                        uint ahLocalBase = ahLocalTri * 2u;
                         mat0 = ahMatRef.entries[ahLocalBase];
                         mat1 = ahMatRef.entries[ahLocalBase + 1u];
                     }
@@ -656,11 +684,16 @@ final class RayTracingShaderStages {
                 vec4 optical;
                 if (shIsStatic) {
                     uint64_t shRawAddr = sectionMaterialAddresses.addrs[uint(gl_InstanceID)];
-                    MaterialRef shMatRef = MaterialRef(shRawAddr & ~1ul);
+                    uint64_t shBaseAddr = shRawAddr & ~1ul;
+                    uint shLocalTri = uint(gl_PrimitiveID);
+                    if (gl_GeometryIndexEXT != 0) {
+                        shLocalTri += MaterialRef(shBaseAddr - 16ul).entries[0].x;
+                    }
+                    MaterialRef shMatRef = MaterialRef(shBaseAddr);
                     uvec4 mat0;
                     uvec4 mat1;
                     if ((shRawAddr & 1ul) != 0ul) {
-                        uvec4 cmat = shMatRef.entries[uint(gl_PrimitiveID)];
+                        uvec4 cmat = shMatRef.entries[shLocalTri];
                         vec2 c0 = unpackUnorm2x16(cmat.x);
                         vec2 c1 = unpackUnorm2x16(cmat.y);
                         vec2 c2 = unpackUnorm2x16(cmat.z);
@@ -669,7 +702,7 @@ final class RayTracingShaderStages {
                         mat1 = uvec4(floatBitsToUint(c2.x), floatBitsToUint(c2.y),
                                      materialPalette.entries[cmat.w * 5u + 4u].z, cmat.w);
                     } else {
-                        uint shLocalBase = uint(gl_PrimitiveID) * 2u;
+                        uint shLocalBase = shLocalTri * 2u;
                         mat0 = shMatRef.entries[shLocalBase];
                         mat1 = shMatRef.entries[shLocalBase + 1u];
                     }

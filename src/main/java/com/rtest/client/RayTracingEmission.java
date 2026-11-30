@@ -2,8 +2,8 @@ package com.rtest.client;
 
 /** Prime-calibrated emission mapping for Minecraft block light levels. */
 final class RayTracingEmission {
-    // Historical calibration for fixed fluid/item radiance, independent of user defaults.
-    static final float LEGACY_REFERENCE_SCALE = 25.0F;
+    // Unified scale matching block-light calibration (no 25x fluid/item mismatch).
+    static final float LEGACY_REFERENCE_SCALE = 1.0F;
     private RayTracingEmission() {
     }
 

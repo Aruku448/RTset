@@ -164,13 +164,13 @@ public final class SaveRegionLodLoader {
                         return;
                     }
                     long mcaMtime = Files.getLastModifiedTime(mca).toMillis();
-                    List<NativeSceneBridge.McaNodeMesh> nodes = tryReadRegionCache(cacheFile, mcaMtime);
+                    List<NativeSceneBridge.McaNodeMesh> nodes = tryReadRegionCache(bridge, cacheFile, mcaMtime);
                     boolean fromCache = nodes != null;
                     if (!fromCache) {
                         nodes = bridge.importMcaRegion(
                             mca, rx, rz, camChunkX, camChunkZ, 4096, desiredTier);
                         if (this.generation == gen && !nodes.isEmpty()) {
-                            writeRegionCache(cacheFile, mcaMtime, nodes);
+                            writeRegionCache(bridge, cacheFile, mcaMtime, nodes);
                         }
                     }
                     if (this.generation != gen || nodes.isEmpty()) {
@@ -279,7 +279,22 @@ public final class SaveRegionLodLoader {
         return root.resolve("rtest_lod_cache").resolve(dimSafe).resolve("r." + rx + "." + rz + ".t" + tier + ".lod");
     }
 
-    private static List<NativeSceneBridge.McaNodeMesh> tryReadRegionCache(Path cacheFile, long expectedMtime) {
+    static List<NativeSceneBridge.McaNodeMesh> tryReadRegionCache(
+        NativeSceneBridge bridge,
+        Path cacheFile,
+        long expectedMtime
+    ) {
+        if (bridge != null) {
+            try {
+                return bridge.readLodCache(cacheFile, expectedMtime);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return tryReadRegionCacheJava(cacheFile, expectedMtime);
+    }
+
+    static List<NativeSceneBridge.McaNodeMesh> tryReadRegionCacheJava(Path cacheFile, long expectedMtime) {
         if (!Files.isRegularFile(cacheFile)) {
             return null;
         }
@@ -324,7 +339,23 @@ public final class SaveRegionLodLoader {
         }
     }
 
-    private static void writeRegionCache(
+    static void writeRegionCache(
+        NativeSceneBridge bridge,
+        Path cacheFile,
+        long mcaMtime,
+        List<NativeSceneBridge.McaNodeMesh> nodes
+    ) {
+        if (bridge != null) {
+            try {
+                bridge.writeLodCache(cacheFile, mcaMtime, nodes);
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+        writeRegionCacheJava(cacheFile, mcaMtime, nodes);
+    }
+
+    static void writeRegionCacheJava(
         Path cacheFile,
         long mcaMtime,
         List<NativeSceneBridge.McaNodeMesh> nodes

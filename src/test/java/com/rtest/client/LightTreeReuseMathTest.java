@@ -52,8 +52,11 @@ public final class LightTreeReuseMathTest {
         var grownLayout = first.materialLayout.update(grownSections);
         if (!RayTracingLightTree.sameLightInputs(first, grownSections, 0, 0, 0, grownLayout))
             throw new AssertionError("Dark section growth must reuse emitter hierarchy and resize only lookup");
-        var lookupGrown = RayTracingLightTree.buildOrReuse(first, grownSections, 0, 0, 0, grownLayout);
-        if (!Arrays.equals(lookupGrown.words(), RayTracingLightTree.build(grownSections, 0, 0, 0, grownLayout).words()))
+        var lookupGrown = RayTracingLightTree.buildOrReuse(first, grownSections, 0, 0, 0, grownLayout, first.lightTree.topLevelOnly());
+        var expectedGrown = first.lightTree.topLevelOnly()
+            ? RayTracingLightTree.buildTopLevelOnly(grownSections, 0, 0, 0, grownLayout, false)
+            : RayTracingLightTree.build(grownSections, 0, 0, 0, grownLayout);
+        if (!Arrays.equals(lookupGrown.words(), expectedGrown.words()))
             throw new AssertionError("Resized light lookup differs from fresh tree/PDF");
         guardCoverage();
         java.util.Random random = new java.util.Random(974);
@@ -109,8 +112,11 @@ public final class LightTreeReuseMathTest {
 
     private static void check(SceneGeometry old, List<SectionGeometry> sections,
                               RayTracingMaterialBuffer.Layout layout, double originX, boolean reuse) {
-        var result = RayTracingLightTree.buildOrReuse(old, sections, originX, 0, 0, layout);
-        var fresh = RayTracingLightTree.build(sections, originX, 0, 0, layout);
+        boolean topLevelOnly = old.lightTree.topLevelOnly();
+        var result = RayTracingLightTree.buildOrReuse(old, sections, originX, 0, 0, layout, topLevelOnly);
+        var fresh = topLevelOnly
+            ? RayTracingLightTree.buildTopLevelOnly(sections, originX, 0, 0, layout, false)
+            : RayTracingLightTree.build(sections, originX, 0, 0, layout);
         if (!Arrays.equals(result.words(), fresh.words())) throw new AssertionError("guard differs from full packed build");
         if ((result == old.lightTree) != reuse) throw new AssertionError("incorrect reuse eligibility");
     }
@@ -122,7 +128,10 @@ public final class LightTreeReuseMathTest {
     }
 
     private static void exact(SceneGeometry scene) {
-        int[] fresh = RayTracingLightTree.build(scene.sections, scene.originX, scene.originY, scene.originZ, scene.materialLayout).words();
+        var freshData = scene.lightTree.topLevelOnly()
+            ? RayTracingLightTree.buildTopLevelOnly(scene.sections, scene.originX, scene.originY, scene.originZ, scene.materialLayout, false)
+            : RayTracingLightTree.build(scene.sections, scene.originX, scene.originY, scene.originZ, scene.materialLayout);
+        int[] fresh = freshData.words();
         if (!Arrays.equals(scene.lightTree.words(), fresh)) throw new AssertionError("reused light-tree words differ from full build");
     }
 
@@ -150,10 +159,13 @@ public final class LightTreeReuseMathTest {
         var layout = initial.materialLayout.update(grown);
         long[] full = new long[9], resized = new long[9];
         for (int i = -4; i < 9; i++) {
+            boolean topLevelOnly = initial.lightTree.topLevelOnly();
             long start = System.nanoTime();
-            var a = RayTracingLightTree.build(grown, 0, 0, 0, layout);
+            var a = topLevelOnly
+                ? RayTracingLightTree.buildTopLevelOnly(grown, 0, 0, 0, layout, false)
+                : RayTracingLightTree.build(grown, 0, 0, 0, layout);
             long middle = System.nanoTime();
-            var b = RayTracingLightTree.buildOrReuse(initial, grown, 0, 0, 0, layout);
+            var b = RayTracingLightTree.buildOrReuse(initial, grown, 0, 0, 0, layout, topLevelOnly);
             long end = System.nanoTime();
             if (!Arrays.equals(a.words(), b.words())) throw new AssertionError("Growth bench packed mismatch");
             sink = Arrays.hashCode(b.words());

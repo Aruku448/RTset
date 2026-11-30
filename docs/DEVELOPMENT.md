@@ -14,11 +14,11 @@ Minecraft 26.2，NeoForge 26.2.0.84，Java 25。使用仓库 Gradle wrapper。Vu
 |---|---|---|
 | Mod/config | `RTest.java`, `RayTracingClientConfig.java` | 注册与客户端参数；默认值在配置源码 |
 | 生命周期/捕获 | `RayTracingProbe.java`, `RayTracingScene.java`, `RtPlatformHooks.java`, `NeoForgeRayTracingHooks.java` | 启停、Loader 无关 SPI、可见 Section、多线程捕获与发布协调 |
-| 地形 LOD / Rust | `RayTracingTerrainLod.java`, `RayTracingTerrainLodScheduler.java`, `RayTracingTerrainProxyStore.java`, `NativeSceneBridge.java`, `NativeVoxelLodBuilder.java`, `SaveRegionLodLoader.java`, `MultiplayerLodCache.java`, `LoadedWorldMeshService.java`, `native/scene/` | 构建/调度代理几何、Rust 并行 `.mca` 读取与 Binary Greedy Meshing 体素 LOD、本地 `.lod` 区域缓存 |
+| 地形 LOD / Rust | `RayTracingTerrainLod.java`, `RayTracingTerrainLodScheduler.java`, `RayTracingTerrainProxyStore.java`, `NativeSceneBridge.java`, `NativeVoxelLodBuilder.java`, `SaveRegionLodLoader.java`, `MultiplayerLodCache.java`, `LoadedWorldMeshService.java`, `native/scene/` | 构建/调度代理几何、Rust 并行 `.mca` 读取与 Binary Greedy Meshing 体素 LOD、4x4x4 Region 增量合并 FFI、Rust `.lod` 区域缓存编解码、材质调色板打包、局部光树建树与词差分扫描 |
 | 动态几何 | `DynamicEntityGeometry.java`, `DynamicInstanceRegistry.java`, `DynamicTlasInstanceWriter.java` | 快照、admission、实例身份与 TLAS 数据 |
 | RT/Vulkan | `RayTracingVulkanPass.java`, `VulkanAccelerationResources.java` | Vulkan 资源、pipeline、dispatch、同步和清理；静态地形材质通过 `SectionMaterialCache` 的 4 MiB `DEVICE_LOCAL` Slab + staging copy + 地址位标签 BDA 上传 |
-| 增量上传 | `RayTracingMaterialBuffer.java`, `MaterialPalette.java`, `PackedBufferDelta.java`, `DynamicMaterialDelta.java` | 静态地形经 `uvec4` 去重材质调色板与 SlabPool 上传（32 B/tri 精模与 16 B/tri 粗 LOD）；动态实例直接差分写入原始 `vec4`（112 B/tri）以避免调色板膨胀 |
-| Shader | `RayTracingShaders.java`, `RayTracingShaderRaygen.java` | RT shader 组装与路径主循环；BSDF、相机段大气输运、发光体逻辑分别在 `RayTracingShaderBsdf`、`RayTracingShaderAtmosphereTransport`、`RayTracingShaderEmitters`；compute shader 在 `src/main/resources` |
+| 增量上传 | `RayTracingMaterialBuffer.java`, `MaterialPalette.java`, `PackedBufferDelta.java`, `DynamicMaterialDelta.java` | 静态地形经 `uvec4` 去重材质调色板与 SlabPool 上传（32 B/tri 精模与 16 B/tri 粗 LOD，支持 Rust 加速打包与词差分）；动态实例直接差分写入原始 `vec4`（112 B/tri）以避免调色板膨胀 |
+| Shader | `RayTracingShaders.java`, `RayTracingShaderRaygen.java`, `WorldRadianceCache.java` | RT shader 组装与路径主循环（含 4 层 Nested Dielectrics 介质栈、GGX 粗糙透射、LabPBR RGB 金属 F0 / SSS、水下体积单次散射、Ray Cones Mipmap LOD、接收面法线朝向光树采样与 `WorldRadianceCache` 模块）；BSDF、相机段大气输运、发光体逻辑分别在 `RayTracingShaderBsdf`、`RayTracingShaderAtmosphereTransport`、`RayTracingShaderEmitters`；compute shader 在 `src/main/resources` |
 | Denoise/upscale | `fsr/NrdDenoiser.java`, `fsr/RtestFsr3.java`, `fsr/RtestFsr3Upscaler.java`, `fsr/DlssReconstruction.java` | NRD、FSR3 与 DLSS/RR；模式见 `RtestDenoiserMode` / `RtestUpscalerMode` |
 | 后处理 | `fsr/RtestPostProcessing.java` | 参考 Sundial 的独立后处理；不是已删除的 Sundial 降噪器 |
 | 体积云 | `fsr/CloudVolumePass.java`, `resources/rtest/shaders/cloud_*.comp` | 半分辨率积云 march，在 NRD 之后、上采样之前合成；噪声资产由 `tools/gen_cloud_noise.py` 生成 |

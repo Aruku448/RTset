@@ -11,6 +11,8 @@ final class RayTracingShaderEmitters {
             const uint LIGHT_EMITTER_WORDS = 16u;
             const uint LIGHT_LEAF_FLAG = 0x80000000u;
             const uint LIGHT_NO_EMITTER = 0xffffffffu;
+            const float LIGHT_MIN_SOFTENING_SQ = 0.25;
+            const float LIGHT_PI = 3.14159265359;
             struct AreaLightSample {
                 vec3 position;
                 vec3 direction;
@@ -21,6 +23,69 @@ final class RayTracingShaderEmitters {
                 uint emitterIndex;
                 vec2 barycentric;
             };
+            vec4 lightUnpackCone(uint packed) {
+                uint qt = (packed >> 24u) & 0xffu;
+                if (qt >= 255u) return vec4(0.0, 1.0, 0.0, LIGHT_PI);
+                float thetaO = float(qt) * (LIGHT_PI / 255.0);
+                float qx = float(packed & 0xfffu);
+                float qy = float((packed >> 12u) & 0xfffu);
+                vec2 p = vec2((qx / 4095.0) * 2.0 - 1.0, (qy / 4095.0) * 2.0 - 1.0);
+                float pz = 1.0 - abs(p.x) - abs(p.y);
+                if (pz < 0.0) {
+                    p = vec2(
+                        (1.0 - abs(p.y)) * (p.x >= 0.0 ? 1.0 : -1.0),
+                        (1.0 - abs(p.x)) * (p.y >= 0.0 ? 1.0 : -1.0));
+                }
+                vec3 v = vec3(p, pz);
+                float len = length(v);
+                return len > 1.0e-8 ? vec4(v / len, thetaO) : vec4(0.0, 1.0, 0.0, LIGHT_PI);
+            }
+            float lightAabbDistanceSquared(vec3 minimum, vec3 maximum, vec3 point) {
+                vec3 closest = clamp(point, minimum, maximum);
+                vec3 delta = point - closest;
+                return dot(delta, delta) + LIGHT_MIN_SOFTENING_SQ;
+            }
+            float lightAabbReceiverWeight(vec3 minimum, vec3 maximum, vec3 point, vec3 receiverNormal) {
+                vec3 support = mix(minimum, maximum, greaterThan(receiverNormal, vec3(0.0)));
+                vec3 toSupport = support - point;
+                float signedHeight = dot(toSupport, receiverNormal);
+                if (signedHeight <= 0.0) {
+                    return 0.02;
+                }
+                vec3 best = clamp(point + receiverNormal * signedHeight, minimum, maximum);
+                vec3 toBest = best - point;
+                float bestDist = length(toBest);
+                float supportDist = length(toSupport);
+                float bestCos = bestDist > 1.0e-6 ? dot(toBest, receiverNormal) / bestDist : 1.0;
+                float supportCos = supportDist > 1.0e-6 ? signedHeight / supportDist : 1.0;
+                float maxCos = max(bestCos, supportCos);
+                return mix(0.15, 1.0, clamp(maxCos, 0.0, 1.0));
+            }
+            float lightConeEmitterWeight(vec3 minimum, vec3 maximum, uint packedCone, vec3 point) {
+                uint qt = (packedCone >> 24u) & 0xffu;
+                if (qt >= 255u) return 1.0;
+                vec3 center = 0.5 * (minimum + maximum);
+                vec3 halfExtent = 0.5 * (maximum - minimum);
+                vec3 toPoint = point - center;
+                float dist = length(toPoint);
+                float radius = length(halfExtent);
+                if (dist <= radius || !(dist > 1.0e-6)) return 1.0;
+                vec4 cone = lightUnpackCone(packedCone);
+                vec3 dirToPoint = toPoint / dist;
+                float cosTheta = clamp(dot(cone.xyz, dirToPoint), -1.0, 1.0);
+                float sinThetaU = clamp(radius / dist, 0.0, 1.0);
+                float cosThetaU = sqrt(max(1.0 - sinThetaU * sinThetaU, 0.0));
+                if (cosTheta >= cosThetaU) return 1.0;
+                float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+                float cosA = cosTheta * cosThetaU + sinTheta * sinThetaU;
+                float sinA = max(sinTheta * cosThetaU - cosTheta * sinThetaU, 0.0);
+                float cosO = cos(cone.w);
+                if (cosA >= cosO) return 1.0;
+                float sinO = sin(cone.w);
+                float cosPrime = cosA * cosO + sinA * sinO;
+                if (cosPrime <= 0.0) return 0.15;
+                return mix(0.15, 1.0, cosPrime);
+            }
             float lightNodeFloatOffset(uint nodesBase, uint node, uint word) {
                 uint base = nodesBase + node * LIGHT_NODE_WORDS + word;
                 return uintBitsToFloat(lightData.values[base]);
@@ -34,15 +99,52 @@ final class RayTracingShaderEmitters {
                     lightNodeFloatOffset(nodesBase, node, 4u),
                     lightNodeFloatOffset(nodesBase, node, 5u),
                     lightNodeFloatOffset(nodesBase, node, 6u));
-                vec3 closest = clamp(point, minimum, maximum);
-                vec3 delta = point - closest;
-                return dot(delta, delta) + lightNodeFloatOffset(nodesBase, node, 7u);
+                return lightAabbDistanceSquared(minimum, maximum, point);
+            }
+            float lightNodeEmitterConeWeightOffset(uint nodesBase, uint node, vec3 point) {
+                vec3 minimum = vec3(
+                    lightNodeFloatOffset(nodesBase, node, 0u),
+                    lightNodeFloatOffset(nodesBase, node, 1u),
+                    lightNodeFloatOffset(nodesBase, node, 2u));
+                vec3 maximum = vec3(
+                    lightNodeFloatOffset(nodesBase, node, 4u),
+                    lightNodeFloatOffset(nodesBase, node, 5u),
+                    lightNodeFloatOffset(nodesBase, node, 6u));
+                uint packedCone = lightData.values[nodesBase + node * LIGHT_NODE_WORDS + 7u];
+                return lightConeEmitterWeight(minimum, maximum, packedCone, point);
             }
             float lightBranchProbabilityOffset(uint nodesBase, uint left, uint right, vec3 point) {
+                float leftCone = lightNodeEmitterConeWeightOffset(nodesBase, left, point);
+                float rightCone = lightNodeEmitterConeWeightOffset(nodesBase, right, point);
                 float leftScore = max(lightNodeFloatOffset(nodesBase, left, 3u), 0.0)
-                    * lightNodeDistanceSquaredOffset(nodesBase, right, point);
+                    * leftCone * lightNodeDistanceSquaredOffset(nodesBase, right, point);
                 float rightScore = max(lightNodeFloatOffset(nodesBase, right, 3u), 0.0)
-                    * lightNodeDistanceSquaredOffset(nodesBase, left, point);
+                    * rightCone * lightNodeDistanceSquaredOffset(nodesBase, left, point);
+                float sum = leftScore + rightScore;
+                // Both children retain support; use this exact left probability in both directions.
+                return sum > 0.0 ? clamp(leftScore / sum, 0.000001, 0.999999) : -1.0;
+            }
+            float lightNodeOrientationWeightOffset(uint nodesBase, uint node, vec3 point, vec3 receiverNormal) {
+                vec3 minimum = vec3(
+                    lightNodeFloatOffset(nodesBase, node, 0u),
+                    lightNodeFloatOffset(nodesBase, node, 1u),
+                    lightNodeFloatOffset(nodesBase, node, 2u));
+                vec3 maximum = vec3(
+                    lightNodeFloatOffset(nodesBase, node, 4u),
+                    lightNodeFloatOffset(nodesBase, node, 5u),
+                    lightNodeFloatOffset(nodesBase, node, 6u));
+                return lightAabbReceiverWeight(minimum, maximum, point, receiverNormal);
+            }
+            float lightBranchProbabilityOriented(uint nodesBase, uint left, uint right,
+                    vec3 point, vec3 receiverNormal) {
+                float leftOrient = lightNodeOrientationWeightOffset(nodesBase, left, point, receiverNormal)
+                    * lightNodeEmitterConeWeightOffset(nodesBase, left, point);
+                float rightOrient = lightNodeOrientationWeightOffset(nodesBase, right, point, receiverNormal)
+                    * lightNodeEmitterConeWeightOffset(nodesBase, right, point);
+                float leftScore = max(lightNodeFloatOffset(nodesBase, left, 3u), 0.0)
+                    * leftOrient * lightNodeDistanceSquaredOffset(nodesBase, right, point);
+                float rightScore = max(lightNodeFloatOffset(nodesBase, right, 3u), 0.0)
+                    * rightOrient * lightNodeDistanceSquaredOffset(nodesBase, left, point);
                 float sum = leftScore + rightScore;
                 // Both children retain support; use this exact left probability in both directions.
                 return sum > 0.0 ? clamp(leftScore / sum, 0.000001, 0.999999) : -1.0;
@@ -152,6 +254,52 @@ final class RayTracingShaderEmitters {
                 if (localEmitter == LIGHT_NO_EMITTER) return LIGHT_NO_EMITTER;
                 return (sectionIdx << 16u) | localEmitter;
             }
+            uint walkLightSubtreeOriented(uint nodesBase, uint forwardBase, vec3 point,
+                    vec3 receiverNormal, inout float value, inout float pdf) {
+                uint node = 0u;
+                for (uint depth = 0u; depth < 64u; depth++) {
+                    uint childOrLeaf = lightData.values[forwardBase + node];
+                    if ((childOrLeaf & LIGHT_LEAF_FLAG) != 0u) return childOrLeaf & 0x7fffffffu;
+                    uint left = childOrLeaf;
+                    uint right = left + 1u;
+                    float leftProbability = lightBranchProbabilityOriented(
+                        nodesBase, left, right, point, receiverNormal);
+                    if (!(leftProbability >= 0.0)) return LIGHT_NO_EMITTER;
+                    float rightProbability = 1.0 - leftProbability;
+                    if (value < leftProbability) {
+                        if (!(leftProbability > 0.0)) return LIGHT_NO_EMITTER;
+                        pdf *= leftProbability;
+                        value /= leftProbability;
+                        node = left;
+                    } else {
+                        if (!(rightProbability > 0.0)) return LIGHT_NO_EMITTER;
+                        pdf *= rightProbability;
+                        value = (value - leftProbability) / rightProbability;
+                        node = right;
+                    }
+                }
+                return LIGHT_NO_EMITTER;
+            }
+            uint pickLightLeafOriented(vec3 point, vec3 receiverNormal, float seed, out float pdf) {
+                pdf = 1.0;
+                if (lightData.values[0] == 0u || lightData.values[1] == 0u) return LIGHT_NO_EMITTER;
+                float value = seed;
+                uint sectionIdx = walkLightSubtreeOriented(
+                    LIGHT_HEADER_WORDS, lightData.values[2], point, receiverNormal, value, pdf);
+                if (sectionIdx == LIGHT_NO_EMITTER || sectionIdx >= lightData.values[1]) return LIGHT_NO_EMITTER;
+                uint sm = lightData.values[4] + sectionIdx * 16u;
+                vec3 sOffset = vec3(
+                    uintBitsToFloat(lightData.values[sm + 8u]),
+                    uintBitsToFloat(lightData.values[sm + 9u]),
+                    uintBitsToFloat(lightData.values[sm + 10u]));
+                uint localBase = lightData.values[sm + 7u];
+                uint localNodeCount = lightData.values[localBase];
+                uint localEmitter = walkLightSubtreeOriented(
+                    localBase + 4u, localBase + 4u + localNodeCount * 8u,
+                    point - sOffset, receiverNormal, value, pdf);
+                if (localEmitter == LIGHT_NO_EMITTER) return LIGHT_NO_EMITTER;
+                return (sectionIdx << 16u) | localEmitter;
+            }
             bool isValidEmitterIndex(uint emitterIndex) {
                 if (emitterIndex == LIGHT_NO_EMITTER || lightData.values[1] == 0u) return false;
                 uint sectionIdx = emitterIndex >> 16u;
@@ -174,7 +322,8 @@ final class RayTracingShaderEmitters {
                 uint sm = lightData.values[4] + sectionIdx * 16u;
                 uint base = emitterWordBase(emitterIndex);
                 uint localTri = lightData.values[base + 15u];
-                uint64_t emRawAddr = sectionMaterialAddresses.addrs[sectionIdx];
+                uint materialSectionIdx = lightData.values[sm + 15u];
+                uint64_t emRawAddr = sectionMaterialAddresses.addrs[materialSectionIdx];
                 MaterialRef matRef = MaterialRef(emRawAddr & ~1ul);
                 uvec4 mat0;
                 uvec4 mat1;
@@ -256,6 +405,50 @@ final class RayTracingShaderEmitters {
                 float topPdf = walkLightReverse(LIGHT_HEADER_WORDS, lightData.values[3], topLeafNode, point);
                 return localPdf * topPdf;
             }
+            float walkLightReverseOriented(uint nodesBase, uint reverseBase, uint node,
+                    vec3 point, vec3 receiverNormal) {
+                float pdf = 1.0;
+                for (uint depth = 0u; depth < 64u; depth++) {
+                    if (node == 0u) return pdf;
+                    uint parent = lightData.values[reverseBase + node];
+                    if (parent == 0xffffffffu) return 0.0;
+                    uint sibling = (node & 1u) != 0u ? node + 1u : node - 1u;
+                    uint left = min(node, sibling);
+                    uint right = max(node, sibling);
+                    float leftProbability = lightBranchProbabilityOriented(
+                        nodesBase, left, right, point, receiverNormal);
+                    if (!(leftProbability >= 0.0)) return 0.0;
+                    float branch = node == left ? leftProbability : 1.0 - leftProbability;
+                    pdf *= branch;
+                    node = parent;
+                }
+                return 0.0;
+            }
+            float emitterSelectionPdfOriented(vec3 point, vec3 receiverNormal, uint emitterIndex) {
+                if (emitterIndex == LIGHT_NO_EMITTER || lightData.values[1] == 0u) return 0.0;
+                uint sectionIdx = emitterIndex >> 16u;
+                uint localEmitter = emitterIndex & 0xffffu;
+                if (sectionIdx >= lightData.values[1]) return 0.0;
+                uint sm = lightData.values[4] + sectionIdx * 16u;
+                uint localEmitterCount = lightData.values[sm + 11u];
+                if (localEmitter >= localEmitterCount) return 0.0;
+                vec3 sOffset = vec3(
+                    uintBitsToFloat(lightData.values[sm + 8u]),
+                    uintBitsToFloat(lightData.values[sm + 9u]),
+                    uintBitsToFloat(lightData.values[sm + 10u]));
+                uint localBase = lightData.values[sm + 7u];
+                uint localNodeCount = lightData.values[localBase];
+                uint localLeafNode = lightData.values[
+                    localBase + 4u + localNodeCount * 10u + localEmitterCount * LIGHT_EMITTER_WORDS + localEmitter];
+                float localPdf = walkLightReverseOriented(
+                    localBase + 4u, localBase + 4u + localNodeCount * 9u,
+                    localLeafNode, point - sOffset, receiverNormal);
+                if (!(localPdf > 0.0)) return 0.0;
+                uint topLeafNode = lightData.values[lightData.values[7] + sectionIdx];
+                float topPdf = walkLightReverseOriented(
+                    LIGHT_HEADER_WORDS, lightData.values[3], topLeafNode, point, receiverNormal);
+                return localPdf * topPdf;
+            }
             """, """
             AreaLightSample sampleAreaLightAtIndex(vec3 surfacePosition, uint emitterIndex,
                     float selectionPdf, vec2 areaSample) {
@@ -275,9 +468,7 @@ final class RayTracingShaderEmitters {
                     uintBitsToFloat(lightData.values[sm + 8u]),
                     uintBitsToFloat(lightData.values[sm + 9u]),
                     uintBitsToFloat(lightData.values[sm + 10u]));
-                uint localBase = lightData.values[sm + 7u];
-                uint localNodeCount = lightData.values[localBase];
-                uint base = localBase + 4u + localNodeCount * 10u + localEmitter * LIGHT_EMITTER_WORDS;
+                uint base = emitterWordBase(emitterIndex);
                 float squareRoot = sqrt(areaSample.x);
                 vec2 barycentric = vec2(squareRoot * (1.0 - areaSample.y), squareRoot * areaSample.y);
                 vec3 corner = sOffset + vec3(
@@ -303,7 +494,13 @@ final class RayTracingShaderEmitters {
                     uintBitsToFloat(lightData.values[base + 12u]),
                     uintBitsToFloat(lightData.values[base + 13u]),
                     uintBitsToFloat(lightData.values[base + 14u]));
-                float lightCosine = max(dot(normal, -direction), 0.0);
+                float rawCos = dot(normal, -direction);
+                // Small emissive models (torches, candles, lantern flames, cross-quads; area < 0.08)
+                // emit from thin two-sided/multi-faceted geometry; allowing attenuated back-side
+                // projection prevents wall torches from losing all downward floor illumination.
+                float lightCosine = area < 0.08
+                    ? (rawCos > 0.0 ? max(rawCos, 0.15) : max(-rawCos, 0.15) * 0.5)
+                    : max(rawCos, 0.0);
                 if (!(lightCosine > 0.0) || !(selectionPdf > 0.0)) return result;
                 result.position = lightPosition;
                 result.direction = direction;
@@ -317,6 +514,11 @@ final class RayTracingShaderEmitters {
             AreaLightSample sampleAreaLight(vec3 surfacePosition, vec3 sampleValue) {
                 float treePdf;
                 uint emitterIndex = pickLightLeaf(surfacePosition, sampleValue.x, treePdf);
+                return sampleAreaLightAtIndex(surfacePosition, emitterIndex, treePdf, sampleValue.yz);
+            }
+            AreaLightSample sampleAreaLight(vec3 surfacePosition, vec3 receiverNormal, vec3 sampleValue) {
+                float treePdf;
+                uint emitterIndex = pickLightLeafOriented(surfacePosition, receiverNormal, sampleValue.x, treePdf);
                 return sampleAreaLightAtIndex(surfacePosition, emitterIndex, treePdf, sampleValue.yz);
             }
             AreaLightSample sampleVolumeAreaLight(vec3 volumePosition, vec3 sampleValue) {
@@ -400,12 +602,12 @@ final class RayTracingShaderEmitters {
                 if (!(volumeDistanceSquared > 1.0e-8)) return vec3(0.0);
                 vec3 volumeDirection = volumeDelta * inversesqrt(volumeDistanceSquared);
                 if (!isValidEmitterIndex(light.emitterIndex)) return vec3(0.0);
-                uint emitterBase = emitterWordBase(light.emitterIndex);
-                float emitterArea = uintBitsToFloat(lightData.values[emitterBase + 3u]);
+                uint base = emitterWordBase(light.emitterIndex);
+                float emitterArea = uintBitsToFloat(lightData.values[base + 3u]);
                 vec3 emitterNormal = vec3(
-                    uintBitsToFloat(lightData.values[emitterBase + 12u]),
-                    uintBitsToFloat(lightData.values[emitterBase + 13u]),
-                    uintBitsToFloat(lightData.values[emitterBase + 14u]));
+                    uintBitsToFloat(lightData.values[base + 12u]),
+                    uintBitsToFloat(lightData.values[base + 13u]),
+                    uintBitsToFloat(lightData.values[base + 14u]));
                 float emitterCosine = max(dot(emitterNormal, -volumeDirection), 0.0);
                 if (!(emitterArea > 0.0) || !(emitterCosine > 0.0)) return vec3(0.0);
                 float volumePdf = light.selectionPdf
@@ -542,13 +744,58 @@ final class RayTracingShaderEmitters {
                         roughness, metallic, reflectivity, receiverEnergy, restirDirectBase);
                     light = restirLight(surfacePosition, selected);
                 } else {
-                    light = sampleAreaLight(surfacePosition, sampleValue);
+                    light = sampleAreaLight(surfacePosition, normal, sampleValue);
                 }
                 if (!(light.pdf > 0.0)) return result;
                 result.light = light;
                 float cosine = max(dot(normal, light.direction), 0.0);
                 if (!(cosine > 0.0)) return result;
                 vec3 sourceRadiance = evaluateEmitter(light.emitterIndex, light.barycentric);
+                if (all(equal(sourceRadiance, vec3(0.0)))
+                        && !((restir.controls.x & 1u) != 0u && restirDirectEligible)) {
+                    // Cutout / LabPBR-masked small emitters (e.g. torches, lanterns) have mostly
+                    // transparent or non-emissive texels. Stratified retries on the same triangle
+                    // recover the emitting flame texels with unbiased 1/4 averaging and zero extra rays.
+                    vec3 sumRadiance = vec3(0.0);
+                    vec2 hitBary = light.barycentric;
+                    for (int retry = 1; retry < 4; retry++) {
+                        vec2 rUv = fract(sampleValue.yz + vec2(float(retry) * 0.75487766, float(retry) * 0.56984029));
+                        float rSqrt = sqrt(rUv.x);
+                        vec2 rBary = vec2(rSqrt * (1.0 - rUv.y), rSqrt * rUv.y);
+                        vec3 rVal = evaluateEmitter(light.emitterIndex, rBary);
+                        if (any(greaterThan(rVal, vec3(0.0)))) {
+                            if (all(equal(sumRadiance, vec3(0.0)))) {
+                                hitBary = rBary;
+                            }
+                            sumRadiance += rVal;
+                        }
+                    }
+                    if (any(greaterThan(sumRadiance, vec3(0.0)))) {
+                        sourceRadiance = sumRadiance * 0.25;
+                        uint rSecIdx = light.emitterIndex >> 16u;
+                        uint rSm = lightData.values[4] + rSecIdx * 16u;
+                        vec3 rOff = vec3(
+                            uintBitsToFloat(lightData.values[rSm + 8u]),
+                            uintBitsToFloat(lightData.values[rSm + 9u]),
+                            uintBitsToFloat(lightData.values[rSm + 10u]));
+                        uint rBase = emitterWordBase(light.emitterIndex);
+                        vec3 rCorner = rOff + vec3(
+                            uintBitsToFloat(lightData.values[rBase]),
+                            uintBitsToFloat(lightData.values[rBase + 1u]),
+                            uintBitsToFloat(lightData.values[rBase + 2u]));
+                        vec3 rE1 = vec3(
+                            uintBitsToFloat(lightData.values[rBase + 4u]),
+                            uintBitsToFloat(lightData.values[rBase + 5u]),
+                            uintBitsToFloat(lightData.values[rBase + 6u]));
+                        vec3 rE2 = vec3(
+                            uintBitsToFloat(lightData.values[rBase + 8u]),
+                            uintBitsToFloat(lightData.values[rBase + 9u]),
+                            uintBitsToFloat(lightData.values[rBase + 10u]));
+                        light.position = rCorner + rE1 * hitBary.x + rE2 * hitBary.y;
+                        light.barycentric = hitBary;
+                        result.light = light;
+                    }
+                }
                 if (all(equal(sourceRadiance, vec3(0.0)))) return result;
                 vec3 emitterShadowOrigin = surfacePosition + normal * 0.002;
                 EmitterVisibilityRay emitterRay = prepareEmitterVisibilityRay(emitterShadowOrigin, light.position);

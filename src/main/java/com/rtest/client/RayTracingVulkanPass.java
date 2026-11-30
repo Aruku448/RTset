@@ -67,6 +67,7 @@ import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkAccelerationStructureBuildGeometryInfoKHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
+import org.lwjgl.vulkan.VkCopyAccelerationStructureInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureBuildRangeInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureInstanceKHR;
 import org.lwjgl.vulkan.VkDependencyInfo;
@@ -150,6 +151,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
         private final List<NativeBuffer> retiredPaletteBuffers = new ArrayList<>();
         private NativeBuffer sectionMaterialAddressesBuffer;
         private final SectionMaterialCache sectionMaterialCache;
+        private final SectionLightCache sectionLightCache;
         private int uploadedPaletteEntries;
         private NativeBuffer lightDataBuffer;
         private boolean pendingGpuLightTreeBuild;
@@ -346,6 +348,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             NativeBuffer materialPaletteBuffer,
             NativeBuffer sectionMaterialAddressesBuffer,
             SectionMaterialCache sectionMaterialCache,
+            SectionLightCache sectionLightCache,
             int uploadedPaletteEntries,
             NativeBuffer lightDataBuffer,
             NativeBuffer pbrBuffer,
@@ -449,6 +452,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             this.materialPaletteBuffer = materialPaletteBuffer;
             this.sectionMaterialAddressesBuffer = sectionMaterialAddressesBuffer;
             this.sectionMaterialCache = sectionMaterialCache;
+            this.sectionLightCache = sectionLightCache;
             this.uploadedPaletteEntries = uploadedPaletteEntries;
             this.lightDataBuffer = lightDataBuffer;
             this.pbrBuffer = pbrBuffer;
@@ -506,7 +510,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     section.terrainNodeKey().level());
                 CachedBlas current = entries.get(key);
                 if (current != null && current.vertexFingerprint == section.vertexFingerprint()
-                    && current.triangleCount == section.triangleCount()) {
+                    && current.triangleCount == section.triangleCount()
+                    && current.opaqueTriangleCount == section.opaqueTriangleCount()) {
                     return current;
                 }
                 // Keep the old value alive until the caller commits the complete geometry
@@ -521,8 +526,13 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     try (NativeBuffer.Mapped mapped = vertexBuffer.map()) {
                         mapped.buffer().asFloatBuffer().put(section.vertices);
                     }
-                    bottomLevel = AccelerationStructure.createBottomLevel(device, vertexBuffer, section.triangleCount);
-                    current = new CachedBlas(key, section.vertexFingerprint(), section.triangleCount, vertexBuffer, bottomLevel);
+                    bottomLevel = Boolean.getBoolean("rtest.opaqueBlasSplit")
+                        ? AccelerationStructure.createStaticBottomLevel(
+                            device, vertexBuffer, section.triangleCount, section.opaqueTriangleCount)
+                        : AccelerationStructure.createStaticSingleGeometryBottomLevel(
+                            device, vertexBuffer, section.triangleCount);
+                    current = new CachedBlas(key, section.vertexFingerprint(), section.triangleCount,
+                        section.opaqueTriangleCount, vertexBuffer, bottomLevel);
                     return current;
                 } catch (Throwable throwable) {
                     if (bottomLevel != null) {
@@ -676,18 +686,21 @@ import com.rtest.client.fsr.RtestFsrSettings;
             final SectionKey key;
             final int materialFingerprint;
             final int triangleCount;
+            final int opaqueTriangleCount;
             final SlabPage page;
             final long offset;
             final long allocatedBytes;
             final long deviceAddress;
             final boolean coarseCompact;
             int[] pendingData;
+            boolean uploadQueued;
             boolean freed;
 
             CachedSectionMaterial(
                 SectionKey key,
                 int materialFingerprint,
                 int triangleCount,
+                int opaqueTriangleCount,
                 boolean coarseCompact,
                 SlabPage page,
                 long offset,
@@ -698,6 +711,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 this.key = key;
                 this.materialFingerprint = materialFingerprint;
                 this.triangleCount = triangleCount;
+                this.opaqueTriangleCount = opaqueTriangleCount;
                 this.coarseCompact = coarseCompact;
                 this.page = page;
                 this.offset = offset;
@@ -716,6 +730,10 @@ import com.rtest.client.fsr.RtestFsrSettings;
         }
 
         static final class SectionMaterialCache implements AutoCloseable {
+            static final int SLAB_HEADER_INTS = 4; // 16-byte header: [opaqueTriangleCount, 0, 0, 0]
+            static final long SLAB_HEADER_BYTES = SLAB_HEADER_INTS * (long)Integer.BYTES;
+            static final int MAX_BUFFER_COPIES_PER_BATCH = 256;
+
             private final List<SlabPage> pages = new ArrayList<>();
             private final Map<SectionKey, CachedSectionMaterial> entries = new HashMap<>();
             private final List<CachedSectionMaterial> retired = new ArrayList<>();
@@ -727,17 +745,45 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 return (Math.max(16L, size) + 15L) & ~15L;
             }
 
+            static int forEachBufferCopyBatch(
+                List<long[]> regions,
+                int maxPerBatch,
+                java.util.function.Consumer<VkBufferCopy.Buffer> consumer
+            ) {
+                if (maxPerBatch <= 0) {
+                    throw new IllegalArgumentException("maxPerBatch must be positive");
+                }
+                int batches = 0;
+                for (int start = 0; start < regions.size(); start += maxPerBatch) {
+                    int count = Math.min(maxPerBatch, regions.size() - start);
+                    try (MemoryStack copyStack = MemoryStack.stackPush()) {
+                        VkBufferCopy.Buffer vkRegions = VkBufferCopy.calloc(count, copyStack);
+                        for (int i = 0; i < count; i++) {
+                            long[] r = regions.get(start + i);
+                            vkRegions.get(i).srcOffset(r[0]).dstOffset(r[1]).size(r[2]);
+                        }
+                        consumer.accept(vkRegions);
+                    }
+                    batches++;
+                }
+                return batches;
+            }
+
             CachedSectionMaterial acquire(VulkanDevice device, SceneGeometry.SectionGeometry section) {
                 SectionKey key = new SectionKey(section.originX, section.originY, section.originZ,
                     section.terrainNodeKey().level());
                 CachedSectionMaterial current = entries.get(key);
                 if (current != null && current.materialFingerprint == section.materialFingerprint
                     && current.triangleCount == section.triangleCount()
+                    && current.opaqueTriangleCount == section.opaqueTriangleCount()
                     && current.coarseCompact == section.coarseCompact) {
                     return current;
                 }
                 int[] compact = section.compactMaterialData();
-                long byteLength = Math.max(16L, (long)compact.length * Integer.BYTES);
+                int[] uploadData = new int[SLAB_HEADER_INTS + compact.length];
+                uploadData[0] = section.opaqueTriangleCount();
+                System.arraycopy(compact, 0, uploadData, SLAB_HEADER_INTS, compact.length);
+                long byteLength = Math.max(SLAB_HEADER_BYTES + 16L, (long)uploadData.length * Integer.BYTES);
                 long alignedBytes = align16(byteLength);
                 SlabPage targetPage = null;
                 long offset = -1L;
@@ -758,10 +804,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     }
                     targetPage = created;
                 }
-                long baseAddr = Math.addExact(targetPage.baseAddress, offset);
+                long baseAddr = Math.addExact(targetPage.baseAddress, offset + SLAB_HEADER_BYTES);
                 long taggedAddr = section.coarseCompact ? (baseAddr | 1L) : baseAddr;
                 return new CachedSectionMaterial(key, section.materialFingerprint,
-                    section.triangleCount(), section.coarseCompact, targetPage, offset, alignedBytes, taggedAddr, compact);
+                    section.triangleCount(), section.opaqueTriangleCount(), section.coarseCompact,
+                    targetPage, offset, alignedBytes, taggedAddr, uploadData);
             }
 
             void commit(List<CachedSectionMaterial> candidates) {
@@ -771,10 +818,12 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         previous.pendingData = null;
                         retired.add(previous);
                     }
-                    if (candidate.pendingData != null && candidate.pendingData.length > 0) {
+                    if (candidate.pendingData != null && candidate.pendingData.length > 0 && !candidate.uploadQueued) {
+                        candidate.uploadQueued = true;
                         this.pendingUploads.add(candidate);
-                    } else {
+                    } else if (candidate.pendingData == null || candidate.pendingData.length == 0) {
                         candidate.pendingData = null;
+                        candidate.uploadQueued = false;
                     }
                 }
             }
@@ -815,19 +864,20 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         activeUploads.add(entry);
                     }
                 }
-                this.pendingUploads.clear();
                 if (activeUploads.isEmpty() || totalBytes <= 0L) {
+                    this.pendingUploads.clear();
                     return false;
                 }
                 if (this.stagingBuffer == null || this.stagingBuffer.size < totalBytes) {
-                    if (this.stagingBuffer != null) {
-                        this.retiredStaging.add(this.stagingBuffer);
-                    }
                     long allocBytes = MaterialPalette.allocationBytes(
                         Math.max(256L * 1024L, totalBytes),
                         this.stagingBuffer != null ? this.stagingBuffer.size : 0L);
-                    this.stagingBuffer = NativeBuffer.create(
+                    NativeBuffer nextStaging = NativeBuffer.create(
                         device, allocBytes, VK10.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+                    if (this.stagingBuffer != null) {
+                        this.retiredStaging.add(this.stagingBuffer);
+                    }
+                    this.stagingBuffer = nextStaging;
                 }
                 Map<SlabPage, List<long[]>> copiesByPage = new java.util.IdentityHashMap<>();
                 try (NativeBuffer.Mapped mapped = this.stagingBuffer.map()) {
@@ -841,20 +891,21 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         copiesByPage.computeIfAbsent(entry.page, ignored -> new ArrayList<>())
                             .add(new long[]{srcByteOffset, entry.offset, byteLen});
                         srcByteOffset += byteLen;
-                        entry.pendingData = null;
                     }
                     mapped.flushOnlyRange(0L, totalBytes);
                 }
                 for (Map.Entry<SlabPage, List<long[]>> pageCopies : copiesByPage.entrySet()) {
-                    List<long[]> regions = pageCopies.getValue();
-                    VkBufferCopy.Buffer vkRegions = VkBufferCopy.calloc(regions.size(), stack);
-                    for (int i = 0; i < regions.size(); i++) {
-                        long[] r = regions.get(i);
-                        vkRegions.get(i).srcOffset(r[0]).dstOffset(r[1]).size(r[2]);
-                    }
-                    VK10.vkCmdCopyBuffer(commandBuffer, this.stagingBuffer.buffer,
-                        pageCopies.getKey().buffer.buffer, vkRegions);
+                    long dstBuffer = pageCopies.getKey().buffer.buffer;
+                    forEachBufferCopyBatch(pageCopies.getValue(), MAX_BUFFER_COPIES_PER_BATCH,
+                        vkRegions -> VK10.vkCmdCopyBuffer(commandBuffer, this.stagingBuffer.buffer, dstBuffer, vkRegions));
                 }
+                // Preserve failure atomicity: clear pending state only after all staging writes
+                // and vkCmdCopyBuffer recordings have succeeded.
+                for (CachedSectionMaterial entry : activeUploads) {
+                    entry.pendingData = null;
+                    entry.uploadQueued = false;
+                }
+                this.pendingUploads.clear();
                 return true;
             }
 
@@ -925,6 +976,267 @@ import com.rtest.client.fsr.RtestFsrSettings;
             }
         }
 
+        private static final class CachedSectionLight {
+            final RayTracingLightTree.SectionEmitters key;
+            final SlabPage page;
+            final long offset;
+            final long allocatedBytes;
+            final long deviceAddress;
+            int[] pendingData;
+            boolean uploadQueued;
+            boolean freed;
+
+            CachedSectionLight(
+                RayTracingLightTree.SectionEmitters key,
+                SlabPage page,
+                long offset,
+                long allocatedBytes,
+                long deviceAddress,
+                int[] pendingData
+            ) {
+                this.key = key;
+                this.page = page;
+                this.offset = offset;
+                this.allocatedBytes = allocatedBytes;
+                this.deviceAddress = deviceAddress;
+                this.pendingData = pendingData;
+            }
+
+            void releaseSpan() {
+                if (!this.freed) {
+                    this.freed = true;
+                    this.pendingData = null;
+                    this.page.free(this.offset, this.allocatedBytes);
+                }
+            }
+        }
+
+        /**
+         * Stores per-section local light subtrees in {@code DEVICE_LOCAL} SlabPages addressed by BDA,
+         * so incremental dirty-section updates only rebuild and upload the tiny top-level section tree.
+         */
+        private static final class SectionLightCache implements AutoCloseable {
+            private final Map<RayTracingLightTree.SectionEmitters, CachedSectionLight> entries = new java.util.IdentityHashMap<>();
+            private final List<SlabPage> pages = new ArrayList<>();
+            private final List<CachedSectionLight> pendingUploads = new ArrayList<>();
+            private final List<CachedSectionLight> retired = new ArrayList<>();
+            private NativeBuffer stagingBuffer;
+            private final List<NativeBuffer> retiredStaging = new ArrayList<>();
+
+            List<CachedSectionLight> acquireForTree(VulkanDevice device, RayTracingLightTree.Data tree) {
+                if (!tree.topLevelOnly()) {
+                    return List.of();
+                }
+                RayTracingLightTree.SectionEmitters[] packed = tree.packedSections();
+                if (packed.length == 0) {
+                    return List.of();
+                }
+                List<CachedSectionLight> acquired = new ArrayList<>(packed.length);
+                try {
+                    for (int i = 0; i < packed.length; i++) {
+                        CachedSectionLight entry = acquire(device, packed[i]);
+                        acquired.add(entry);
+                        tree.patchSectionBda(i, entry.deviceAddress);
+                    }
+                    return acquired;
+                } catch (Throwable failure) {
+                    abort(acquired);
+                    throw failure;
+                }
+            }
+
+            private CachedSectionLight acquire(VulkanDevice device, RayTracingLightTree.SectionEmitters ce) {
+                CachedSectionLight current = this.entries.get(ce);
+                if (current != null && !current.freed) {
+                    return current;
+                }
+                int[] words = ce.localWords;
+                long rawBytes = Math.max(16L, (long)words.length * Integer.BYTES);
+                long alignedBytes = (rawBytes + 15L) & ~15L;
+                SlabPage targetPage = null;
+                long offset = -1L;
+                for (SlabPage page : this.pages) {
+                    offset = page.allocate(alignedBytes);
+                    if (offset >= 0L) {
+                        targetPage = page;
+                        break;
+                    }
+                }
+                if (targetPage == null) {
+                    long pageSize = Math.max(SlabPage.DEFAULT_PAGE_BYTES, alignedBytes);
+                    SlabPage created = new SlabPage(device, pageSize);
+                    this.pages.add(created);
+                    offset = created.allocate(alignedBytes);
+                    if (offset < 0L) {
+                        throw new IllegalStateException("Failed to suballocate section light slab span");
+                    }
+                    targetPage = created;
+                }
+                long baseAddr = Math.addExact(targetPage.baseAddress, offset);
+                return new CachedSectionLight(ce, targetPage, offset, alignedBytes, baseAddr, words);
+            }
+
+            void commit(List<CachedSectionLight> candidates) {
+                for (CachedSectionLight candidate : candidates) {
+                    CachedSectionLight previous = this.entries.put(candidate.key, candidate);
+                    if (previous != null && previous != candidate) {
+                        previous.pendingData = null;
+                        this.retired.add(previous);
+                    }
+                    if (candidate.pendingData != null && candidate.pendingData.length > 0 && !candidate.uploadQueued) {
+                        candidate.uploadQueued = true;
+                        this.pendingUploads.add(candidate);
+                    } else if (candidate.pendingData == null || candidate.pendingData.length == 0) {
+                        candidate.pendingData = null;
+                        candidate.uploadQueued = false;
+                    }
+                }
+            }
+
+            void abort(List<CachedSectionLight> candidates) {
+                for (CachedSectionLight candidate : candidates) {
+                    if (this.entries.get(candidate.key) != candidate) {
+                        candidate.releaseSpan();
+                    }
+                }
+                pruneEmptyPages();
+            }
+
+            void trim(List<CachedSectionLight> activeList) {
+                if (this.entries.size() <= 4096) {
+                    return;
+                }
+                Set<RayTracingLightTree.SectionEmitters> active = java.util.Collections.newSetFromMap(
+                    new java.util.IdentityHashMap<>(activeList.size() * 2 + 1));
+                for (CachedSectionLight entry : activeList) {
+                    active.add(entry.key);
+                }
+                var iterator = this.entries.entrySet().iterator();
+                while (iterator.hasNext()) {
+                    var entry = iterator.next();
+                    if (!active.contains(entry.getKey())) {
+                        entry.getValue().pendingData = null;
+                        this.retired.add(entry.getValue());
+                        iterator.remove();
+                    }
+                }
+            }
+
+            boolean flushUploads(VulkanDevice device, VkCommandBuffer commandBuffer) {
+                if (this.pendingUploads.isEmpty()) {
+                    return false;
+                }
+                long totalBytes = 0L;
+                List<CachedSectionLight> activeUploads = new ArrayList<>(this.pendingUploads.size());
+                for (CachedSectionLight entry : this.pendingUploads) {
+                    if (!entry.freed && entry.pendingData != null && entry.pendingData.length > 0) {
+                        totalBytes += (long)entry.pendingData.length * Integer.BYTES;
+                        activeUploads.add(entry);
+                    }
+                }
+                if (activeUploads.isEmpty() || totalBytes <= 0L) {
+                    this.pendingUploads.clear();
+                    return false;
+                }
+                if (this.stagingBuffer == null || this.stagingBuffer.size < totalBytes) {
+                    NativeBuffer previousStaging = this.stagingBuffer;
+                    long allocBytes = MaterialPalette.allocationBytes(
+                        Math.max(256L * 1024L, totalBytes),
+                        previousStaging != null ? previousStaging.size : 0L);
+                    this.stagingBuffer = NativeBuffer.create(
+                        device, allocBytes, VK10.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+                    if (previousStaging != null) {
+                        this.retiredStaging.add(previousStaging);
+                    }
+                }
+                Map<SlabPage, List<long[]>> copiesByPage = new java.util.IdentityHashMap<>();
+                try (NativeBuffer.Mapped mapped = this.stagingBuffer.map()) {
+                    mapped.flushOnlyWrittenRanges();
+                    var dstInts = mapped.buffer().duplicate().order(ByteOrder.nativeOrder()).asIntBuffer();
+                    long srcByteOffset = 0L;
+                    for (CachedSectionLight entry : activeUploads) {
+                        int[] data = entry.pendingData;
+                        dstInts.put(data);
+                        long byteLen = (long)data.length * Integer.BYTES;
+                        copiesByPage.computeIfAbsent(entry.page, ignored -> new ArrayList<>())
+                            .add(new long[]{srcByteOffset, entry.offset, byteLen});
+                        srcByteOffset += byteLen;
+                    }
+                    mapped.flushOnlyRange(0L, totalBytes);
+                }
+                for (Map.Entry<SlabPage, List<long[]>> pageCopies : copiesByPage.entrySet()) {
+                    long dstBuffer = pageCopies.getKey().buffer.buffer;
+                    SectionMaterialCache.forEachBufferCopyBatch(pageCopies.getValue(),
+                        SectionMaterialCache.MAX_BUFFER_COPIES_PER_BATCH,
+                        vkRegions -> VK10.vkCmdCopyBuffer(commandBuffer, this.stagingBuffer.buffer, dstBuffer, vkRegions));
+                }
+                for (CachedSectionLight entry : activeUploads) {
+                    entry.pendingData = null;
+                    entry.uploadQueued = false;
+                }
+                this.pendingUploads.clear();
+                return true;
+            }
+
+            void retireCompleted() {
+                for (CachedSectionLight entry : this.retired) {
+                    entry.releaseSpan();
+                }
+                this.retired.clear();
+                for (NativeBuffer staleStaging : this.retiredStaging) {
+                    staleStaging.close();
+                }
+                this.retiredStaging.clear();
+                pruneEmptyPages();
+            }
+
+            private void pruneEmptyPages() {
+                if (this.pages.size() <= 1) return;
+                for (int i = this.pages.size() - 1; i >= 0 && this.pages.size() > 1; i--) {
+                    SlabPage page = this.pages.get(i);
+                    if (page.isEmpty()) {
+                        this.pages.remove(i);
+                        page.close();
+                    }
+                }
+            }
+
+            @Override
+            public void close() {
+                Throwable failure = null;
+                this.entries.clear();
+                this.retired.clear();
+                this.pendingUploads.clear();
+                if (this.stagingBuffer != null) {
+                    try {
+                        this.stagingBuffer.close();
+                    } catch (Throwable cleanupFailure) {
+                        failure = cleanupFailure;
+                    }
+                    this.stagingBuffer = null;
+                }
+                for (NativeBuffer stale : this.retiredStaging) {
+                    try {
+                        stale.close();
+                    } catch (Throwable cleanupFailure) {
+                        if (failure == null) failure = cleanupFailure;
+                        else failure.addSuppressed(cleanupFailure);
+                    }
+                }
+                this.retiredStaging.clear();
+                for (SlabPage page : this.pages) {
+                    try {
+                        page.close();
+                    } catch (Throwable cleanupFailure) {
+                        if (failure == null) failure = cleanupFailure;
+                        else failure.addSuppressed(cleanupFailure);
+                    }
+                }
+                this.pages.clear();
+                rethrow(failure);
+            }
+        }
+
         private record SectionKey(int x, int y, int z, int lodLevel) {
         }
 
@@ -944,18 +1256,29 @@ import com.rtest.client.fsr.RtestFsrSettings;
             private final SectionKey key;
             private final int vertexFingerprint;
             private final int triangleCount;
-            private final NativeBuffer vertexBuffer;
+            private final int opaqueTriangleCount;
+            private NativeBuffer vertexBuffer;
             private final AccelerationStructure bottomLevel;
             private boolean built;
             private boolean closed;
 
-            private CachedBlas(SectionKey key, int vertexFingerprint, int triangleCount, NativeBuffer vertexBuffer,
-                               AccelerationStructure bottomLevel) {
+            private CachedBlas(SectionKey key, int vertexFingerprint, int triangleCount, int opaqueTriangleCount,
+                               NativeBuffer vertexBuffer, AccelerationStructure bottomLevel) {
                 this.key = key;
                 this.vertexFingerprint = vertexFingerprint;
                 this.triangleCount = triangleCount;
+                this.opaqueTriangleCount = opaqueTriangleCount;
                 this.vertexBuffer = vertexBuffer;
                 this.bottomLevel = bottomLevel;
+            }
+
+            void releaseVertexBuffer() {
+                NativeBuffer buffer = this.vertexBuffer;
+                this.vertexBuffer = null;
+                this.bottomLevel.clearInputBuffer();
+                if (buffer != null) {
+                    buffer.close();
+                }
             }
 
             @Override
@@ -967,7 +1290,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 try {
                     this.bottomLevel.close();
                 } finally {
-                    this.vertexBuffer.close();
+                    NativeBuffer buffer = this.vertexBuffer;
+                    this.vertexBuffer = null;
+                    if (buffer != null) {
+                        buffer.close();
+                    }
                 }
             }
         }
@@ -1033,6 +1360,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
             NativeBuffer sectionMaterialAddressesBuffer = null;
             SectionMaterialCache sectionMaterialCache = new SectionMaterialCache();
             List<CachedSectionMaterial> initialSectionMaterials = new ArrayList<>();
+            SectionLightCache sectionLightCache = new SectionLightCache();
+            List<CachedSectionLight> initialSectionLights = List.of();
             NativeBuffer lightDataBuffer = null;
             GpuLightTreeBuilder lightTreeBuilder = null;
             NativeBuffer pbrBuffer = null;
@@ -1117,10 +1446,11 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 for (DynamicCachedBlas cached : dynamicInstances.blases()) {
                     scratchSize = Math.max(scratchSize, cached.bottomLevel.scratchSize);
                 }
+                long scratchAlignment = Math.max(1L, limits.minScratchAlignment());
+                scratchSize = Math.max(scratchSize, requiredStaticBatchScratch(sectionBlas, scratchAlignment));
                 scratchBuffer = NativeBuffer.create(
                     device,
-                    VulkanAccelerationResources.scratchBufferSize(scratchSize, Math.max(1L,
-                        limits.minScratchAlignment())),
+                    VulkanAccelerationResources.scratchBufferSize(scratchSize, scratchAlignment),
                     VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                     false
                 );
@@ -1180,6 +1510,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                             (long)initialPaletteEntries * MaterialPalette.PALETTE_FLOATS_PER_ENTRY * Float.BYTES);
                     }
                 }
+                initialSectionLights = sectionLightCache.acquireForTree(device, geometry.lightTree);
                 lightDataBuffer = uploadLightDataBuffer(device, geometry.lightTree, 0L);
                 boolean initialPendingGpuLightTree = false;
                 if (geometry.lightTree.gpuBuild()) {
@@ -1767,6 +2098,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         materialPaletteBuffer,
                         sectionMaterialAddressesBuffer,
                         sectionMaterialCache,
+                        sectionLightCache,
                         initialPaletteEntries,
                         lightDataBuffer,
                         pbrBuffer,
@@ -1823,6 +2155,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     blasCache.trim(activeKeys);
                     sectionMaterialCache.commit(initialSectionMaterials);
                     sectionMaterialCache.trim(activeKeys);
+                    sectionLightCache.commit(initialSectionLights);
+                    sectionLightCache.trim(initialSectionLights);
                     encoder = null;
                     return resources;
                 }
@@ -1883,6 +2217,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     throwable.addSuppressed(cleanupFailure);
                 }
                 closeDuringFailure(sectionMaterialCache, throwable);
+                closeDuringFailure(sectionLightCache, throwable);
                 throw throwable;
             }
         }
@@ -2183,6 +2518,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             boolean fullTemporalReset = this.geometry.revision() != nextGeometry.revision();
             List<CachedBlas> nextBlas = new ArrayList<>();
             List<CachedSectionMaterial> nextSectionMaterials = new ArrayList<>(nextGeometry.sections.size());
+            List<CachedSectionLight> nextSectionLights = List.of();
             Set<SectionKey> activeKeys = new HashSet<>();
             NativeBuffer nextInstance = null;
             NativeBuffer nextMaterial = null;
@@ -2288,6 +2624,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     scratchSize = Math.max(scratchSize, cached.bottomLevel.scratchSize);
                 }
                 long scratchAlignment = Math.max(1L, this.accelerationLimits.minScratchAlignment());
+                scratchSize = Math.max(scratchSize, requiredStaticBatchScratch(nextBlas, scratchAlignment));
                 long requiredScratchBufferSize = VulkanAccelerationResources.scratchBufferSize(scratchSize, scratchAlignment);
                 reuseScratch = reuseTopLevel && requiredScratchBufferSize <= this.scratchBuffer.size;
                 nextScratch = reuseScratch
@@ -2325,6 +2662,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 ensureMaterialPaletteUploaded();
                 materialNanos = System.nanoTime() - phaseStart;
                 phaseStart = System.nanoTime();
+                nextSectionLights = this.sectionLightCache.acquireForTree(this.device, nextGeometry.lightTree);
                 int[] nextLightWords = nextGeometry.lightTree.words();
                 reuseLightData = java.util.Arrays.equals(this.geometry.lightTree.words(), nextLightWords);
                 nextPendingGpuLightTreeBuild = reuseLightData
@@ -2446,6 +2784,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     if (nextTerrainNodeMetadata != null) RtResourceRollback.attempt(throwable, nextTerrainNodeMetadata::close);
                 }
                 RtResourceRollback.attempt(throwable, () -> this.sectionMaterialCache.abort(nextSectionMaterials));
+                final List<CachedSectionLight> abortSectionLights = nextSectionLights;
+                RtResourceRollback.attempt(throwable, () -> this.sectionLightCache.abort(abortSectionLights));
                 RtResourceRollback.attempt(throwable, () -> blasCache.abort(nextBlas));
                 throw throwable;
             }
@@ -2457,6 +2797,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
             blasCache.trim(activeKeys);
             this.sectionMaterialCache.commit(nextSectionMaterials);
             this.sectionMaterialCache.trim(activeKeys);
+            this.sectionLightCache.commit(nextSectionLights);
+            this.sectionLightCache.trim(nextSectionLights);
             AccelerationStructure oldTopLevel = this.topLevel;
             NativeBuffer oldInstance = this.instanceBuffer;
             NativeBuffer oldScratch = this.scratchBuffer;
@@ -3688,6 +4030,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             }
             if (this.dynamicBlasRetirement.completed()) this.dynamicInstances.retireCompleted();
             this.sectionMaterialCache.retireCompleted();
+            this.sectionLightCache.retireCompleted();
             for (NativeBuffer retiredPalette : this.retiredPaletteBuffers) {
                 retiredPalette.close();
             }
@@ -4051,6 +4394,26 @@ import com.rtest.client.fsr.RtestFsrSettings;
             return this.outputHeight;
         }
 
+        private static long requiredStaticBatchScratch(List<CachedBlas> sectionBlas, long alignment) {
+            int unbuiltCount = 0;
+            for (CachedBlas cached : sectionBlas) {
+                if (!cached.built) {
+                    unbuiltCount++;
+                }
+            }
+            if (unbuiltCount <= 1) {
+                return 0L;
+            }
+            long[] sizes = new long[unbuiltCount];
+            int idx = 0;
+            for (CachedBlas cached : sectionBlas) {
+                if (!cached.built) {
+                    sizes[idx++] = cached.bottomLevel.scratchSize;
+                }
+            }
+            return BlasBuildBatch.plan(sizes, alignment).bytes();
+        }
+
         private void recordBlas(org.lwjgl.vulkan.VkCommandBuffer commandBuffer, MemoryStack stack,
                                 AccelerationStructure blas, boolean update) {
             if (blas.closed || blas.storage.closed || blas.inputBuffer == null || blas.inputBuffer.closed) {
@@ -4076,8 +4439,8 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     update
                 );
                 var info = blas.buildInfo(blasStack, inputAddress, scratchAddress, update);
-                var range = VkAccelerationStructureBuildRangeInfoKHR.calloc(blasStack).primitiveCount(blas.primitiveCount);
-                KHRAccelerationStructure.vkCmdBuildAccelerationStructuresKHR(commandBuffer, info, blasStack.pointers(range.address()));
+                var ranges = blas.buildRanges(blasStack);
+                KHRAccelerationStructure.vkCmdBuildAccelerationStructuresKHR(commandBuffer, info, blasStack.pointers(ranges.address()));
             }
             // Every build reuses the same scratch region. Serialize BOTH reads and writes.
             barrier(commandBuffer, stack,
@@ -4087,6 +4450,78 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                 KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
                     | KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+        }
+
+        /** Independent static BLAS builds share a command, but never a scratch interval. */
+        private int recordStaticBlasBatches(VkCommandBuffer commandBuffer, List<CachedBlas> builds) {
+            if (builds.isEmpty()) {
+                return 0;
+            }
+            long alignment = Math.max(1L, this.accelerationLimits.minScratchAlignment());
+            long base = this.scratchBuffer.deviceAddress();
+            long alignedBase = VulkanAccelerationResources.alignDeviceAddress(base, alignment);
+            long availableScratch = this.scratchBuffer.size - (alignedBase - base);
+            long[] sizes = new long[builds.size()];
+            for (int i = 0; i < builds.size(); i++) {
+                sizes[i] = builds.get(i).bottomLevel.scratchSize;
+            }
+            BlasBuildBatch.Plan plan = BlasBuildBatch.plan(sizes, alignment);
+            List<BlasBuildBatch.Batch> batches = plan.bytes() <= availableScratch
+                ? plan.batches()
+                : planBatchesWithinBudget(sizes, alignment, availableScratch);
+            for (BlasBuildBatch.Batch batch : batches) {
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    var infos = VkAccelerationStructureBuildGeometryInfoKHR.calloc(batch.count(), stack);
+                    PointerBuffer ranges = stack.mallocPointer(batch.count());
+                    for (int i = 0; i < batch.count(); i++) {
+                        AccelerationStructure blas = builds.get(batch.first() + i).bottomLevel;
+                        if (blas.closed || blas.storage.closed || blas.inputBuffer == null || blas.inputBuffer.closed) {
+                            throw new IllegalStateException("Attempted to batch a closed static BLAS");
+                        }
+                        long scratchAddress = Math.addExact(alignedBase, batch.offsets()[i]);
+                        long inputAddress = blas.inputBuffer.deviceAddress();
+                        VulkanAccelerationResources.validateBuildArguments(false, inputAddress,
+                            blas.inputBuffer.size, blas.primitiveCount, base, scratchAddress,
+                            this.scratchBuffer.size, blas.scratchSize, alignment,
+                            blas.storage.size, blas.handle, false);
+                        infos.get(i).set(blas.buildInfo(stack, inputAddress, scratchAddress, false).get(0));
+                        var range = blas.buildRanges(stack);
+                        ranges.put(i, range.address());
+                    }
+                    KHRAccelerationStructure.vkCmdBuildAccelerationStructuresKHR(commandBuffer, infos, ranges);
+                    barrier(commandBuffer, stack,
+                        KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                        KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                            | KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                        KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                        KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                            | KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+                }
+            }
+            return batches.size();
+        }
+
+        private static List<BlasBuildBatch.Batch> planBatchesWithinBudget(long[] sizes, long alignment, long budget) {
+            List<BlasBuildBatch.Batch> batches = new ArrayList<>();
+            int first = 0;
+            while (first < sizes.length) {
+                long[] offsets = new long[Math.min(BlasBuildBatch.MAX_BUILDS, sizes.length - first)];
+                long end = 0L;
+                int count = 0;
+                while (count < offsets.length) {
+                    long size = sizes[first + count];
+                    long offset = Math.addExact(end, alignment - 1L) & -alignment;
+                    long next = Math.addExact(offset, size);
+                    if (count > 0 && next > budget) {
+                        break;
+                    }
+                    offsets[count++] = offset;
+                    end = next;
+                }
+                batches.add(new BlasBuildBatch.Batch(first, java.util.Arrays.copyOf(offsets, count), end));
+                first += count;
+            }
+            return batches;
         }
 
         /** Independent BLAS builds share a command, but never a scratch interval. */
@@ -4113,8 +4548,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                             this.scratchBuffer.size, blas.scratchSize, alignment,
                             blas.storage.size, blas.handle, false);
                         infos.get(i).set(blas.buildInfo(stack, inputAddress, scratchAddress, false).get(0));
-                        var range = VkAccelerationStructureBuildRangeInfoKHR.calloc(stack)
-                            .primitiveCount(blas.primitiveCount);
+                        var range = blas.buildRanges(stack);
                         ranges.put(i, range.address());
                     }
                     KHRAccelerationStructure.vkCmdBuildAccelerationStructuresKHR(commandBuffer, infos, ranges);
@@ -4160,119 +4594,356 @@ import com.rtest.client.fsr.RtestFsrSettings;
             return this.topLevel.buildInfo(stack, inputAddress, scratchAddress, update);
         }
 
+        private void recordIncrementalTopLevelBuild(VkCommandBuffer commandBuffer, MemoryStack stack) {
+            barrier(commandBuffer, stack,
+                VK10.VK_PIPELINE_STAGE_HOST_BIT, VK10.VK_ACCESS_HOST_WRITE_BIT,
+                KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK10.VK_ACCESS_SHADER_READ_BIT);
+            try (MemoryStack tlasStack = MemoryStack.stackPush()) {
+                VkAccelerationStructureBuildGeometryInfoKHR.Buffer tlasInfo = topLevelBuildInfo(
+                    tlasStack, topLevelUpdatePending);
+                VkAccelerationStructureBuildRangeInfoKHR tlasRange = VkAccelerationStructureBuildRangeInfoKHR
+                    .calloc(tlasStack).primitiveCount(topLevel.primitiveCount);
+                PointerBuffer tlasRanges = tlasStack.mallocPointer(1).put(tlasRange.address());
+                tlasRanges.flip();
+                KHRAccelerationStructure.vkCmdBuildAccelerationStructuresKHR(commandBuffer, tlasInfo, tlasRanges);
+            }
+            barrier(commandBuffer, stack,
+                KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                    | VK12.VK_ACCESS_SHADER_READ_BIT);
+        }
+
+        private record PendingCompaction(
+            int sectionIndex,
+            CachedBlas section,
+            long oldAddress,
+            AccelerationStructure.CompactedStorage compacted
+        ) {}
+
+        private void writeCompactedBlasAddresses(List<PendingCompaction> compactions, boolean useCompacted) {
+            if (compactions.isEmpty()) {
+                return;
+            }
+            long stride = VkAccelerationStructureInstanceKHR.SIZEOF;
+            long slot0Old = 0L;
+            long slot0New = 0L;
+            boolean slot0Changed = false;
+            try (NativeBuffer.Mapped mapped = this.instanceBuffer.map()) {
+                mapped.flushOnlyWrittenRanges();
+                long baseAddress = MemoryUtil.memAddress(mapped.buffer());
+                for (PendingCompaction item : compactions) {
+                    long targetAddr = useCompacted ? item.compacted.deviceAddress : item.oldAddress;
+                    long byteOffset = (long)item.sectionIndex * stride;
+                    VkAccelerationStructureInstanceKHR instance = VkAccelerationStructureInstanceKHR.create(
+                        baseAddress + byteOffset);
+                    instance.accelerationStructureReference(targetAddr);
+                    mapped.flushOnlyRange(byteOffset, stride);
+                    if (item.sectionIndex == 0) {
+                        slot0Changed = true;
+                        slot0Old = useCompacted ? item.oldAddress : item.compacted.deviceAddress;
+                        slot0New = targetAddr;
+                    }
+                }
+                if (slot0Changed && this.topLevel != null) {
+                    int totalSlots = this.topLevel.primitiveCount;
+                    for (int slot = this.sectionBlas.size(); slot < totalSlots; slot++) {
+                        long byteOffset = (long)slot * stride;
+                        VkAccelerationStructureInstanceKHR instance = VkAccelerationStructureInstanceKHR.create(
+                            baseAddress + byteOffset);
+                        if (instance.accelerationStructureReference() == slot0Old) {
+                            instance.accelerationStructureReference(slot0New);
+                            mapped.flushOnlyRange(byteOffset, stride);
+                        }
+                    }
+                }
+            }
+            if (this.terrainBlasAddressBuffer != null) {
+                try (NativeBuffer.Mapped mapped = this.terrainBlasAddressBuffer.map()) {
+                    mapped.flushOnlyWrittenRanges();
+                    ByteBuffer buf = mapped.buffer().order(ByteOrder.nativeOrder());
+                    for (PendingCompaction item : compactions) {
+                        long byteOffset = (long)item.sectionIndex * Long.BYTES;
+                        if (byteOffset + Long.BYTES <= this.terrainBlasAddressBuffer.size) {
+                            buf.putLong((int)byteOffset, useCompacted ? item.compacted.deviceAddress : item.oldAddress);
+                            mapped.flushOnlyRange(byteOffset, Long.BYTES);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void compactStaticBlasesAndFinishTlas(
+            List<CachedBlas> builtStatic,
+            List<Integer> builtStaticIndices,
+            long queryPool,
+            boolean buildTlas,
+            RayTracingFrameTiming timing
+        ) {
+            List<PendingCompaction> compactions = new ArrayList<>();
+            try {
+                if (queryPool != VK10.VK_NULL_HANDLE && !builtStatic.isEmpty()) {
+                    long[] compactedSizes = new long[builtStatic.size()];
+                    int queryResult = VK10.vkGetQueryPoolResults(
+                        device.vkDevice(),
+                        queryPool,
+                        0,
+                        builtStatic.size(),
+                        compactedSizes,
+                        Long.BYTES,
+                        VK10.VK_QUERY_RESULT_64_BIT | VK10.VK_QUERY_RESULT_WAIT_BIT
+                    );
+                    if (queryResult == VK10.VK_SUCCESS) {
+                        for (int i = 0; i < builtStatic.size(); i++) {
+                            CachedBlas section = builtStatic.get(i);
+                            long compactedSize = compactedSizes[i];
+                            if (compactedSize > 0L && compactedSize < section.bottomLevel.storage.size) {
+                                try {
+                                    AccelerationStructure.CompactedStorage compacted =
+                                        AccelerationStructure.createCompactedStorage(device, compactedSize);
+                                    compactions.add(new PendingCompaction(
+                                        builtStaticIndices.get(i), section, section.bottomLevel.deviceAddress, compacted));
+                                } catch (Throwable compactionAllocFailure) {
+                                    LOGGER.warn("RTest BLAS compaction allocation failed for section; keeping uncompacted",
+                                        compactionAllocFailure);
+                                }
+                            }
+                        }
+                    } else {
+                        LOGGER.warn("RTest BLAS compaction size query returned {}; skipping compaction", queryResult);
+                    }
+                }
+            } finally {
+                if (queryPool != VK10.VK_NULL_HANDLE) {
+                    VK10.vkDestroyQueryPool(device.vkDevice(), queryPool, null);
+                }
+            }
+
+            if (compactions.isEmpty() && !buildTlas) {
+                return;
+            }
+
+            boolean addressesUpdated = false;
+            VkCommandBuffer commandBuffer = null;
+            boolean commandBufferEnded = false;
+            long commandRecordStart = System.nanoTime();
+            try {
+                if (!compactions.isEmpty()) {
+                    writeCompactedBlasAddresses(compactions, true);
+                    addressesUpdated = true;
+                }
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    commandBuffer = encoder.allocateAndBeginTransientCommandBuffer();
+                    VkCopyAccelerationStructureInfoKHR copyInfo = VkCopyAccelerationStructureInfoKHR.calloc(stack)
+                        .sType$Default()
+                        .mode(KHRAccelerationStructure.VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR);
+                    for (PendingCompaction item : compactions) {
+                        copyInfo.src(item.section.bottomLevel.handle)
+                            .dst(item.compacted.handle);
+                        KHRAccelerationStructure.vkCmdCopyAccelerationStructureKHR(commandBuffer, copyInfo);
+                    }
+                    if (!compactions.isEmpty()) {
+                        barrier(commandBuffer, stack,
+                            KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                            KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+                    }
+                    if (buildTlas) {
+                        recordIncrementalTopLevelBuild(commandBuffer, stack);
+                    }
+                    int endResult = VK10.vkEndCommandBuffer(commandBuffer);
+                    commandBufferEnded = true;
+                    VulkanUtils.crashIfFailure(device, endResult,
+                        "Failed to end BLAS compaction command buffer");
+                    encoder.execute(commandBuffer);
+                    timing.add(RayTracingFrameTiming.Segment.COMMAND_RECORD, commandRecordStart);
+                    try (GpuFence fence = encoder.createFence()) {
+                        encoder.submit();
+                        long fenceWaitStart = System.nanoTime();
+                        try {
+                            if (!fence.awaitCompletion(5_000_000_000L)) {
+                                throw new IllegalStateException("Timed out waiting for BLAS compaction");
+                            }
+                        } finally {
+                            timing.add(RayTracingFrameTiming.Segment.FENCE_WAIT_CPU, fenceWaitStart);
+                        }
+                    }
+                }
+                for (PendingCompaction item : compactions) {
+                    item.section.bottomLevel.commitCompactedStorage(item.compacted);
+                }
+            } catch (Throwable throwable) {
+                if (commandBuffer != null && !commandBufferEnded) {
+                    VK10.vkEndCommandBuffer(commandBuffer);
+                }
+                if (addressesUpdated) {
+                    try {
+                        writeCompactedBlasAddresses(compactions, false);
+                    } catch (Throwable restoreFailure) {
+                        throwable.addSuppressed(restoreFailure);
+                    }
+                }
+                for (PendingCompaction item : compactions) {
+                    try {
+                        item.compacted.close();
+                    } catch (Throwable closeFailure) {
+                        throwable.addSuppressed(closeFailure);
+                    }
+                }
+                throw throwable;
+            }
+        }
+
         private void buildAccelerationStructuresIncrementally(RayTracingFrameTiming timing) {
-            List<Object> newlyBuilt = new ArrayList<>();
+            List<DynamicCachedBlas> builtDynamic = new ArrayList<>();
+            List<CachedBlas> builtStatic = new ArrayList<>();
+            List<Integer> builtStaticIndices = new ArrayList<>();
             long commandRecordStart = System.nanoTime();
             VkCommandBuffer commandBuffer = null;
             boolean commandBufferEnded = false;
+            long queryPool = VK10.VK_NULL_HANDLE;
+            boolean queryPoolOwnedByCompaction = false;
             try {
+                boolean allBlasBuilt = true;
                 try (MemoryStack stack = MemoryStack.stackPush()) {
                     commandBuffer = encoder.allocateAndBeginTransientCommandBuffer();
-                diagnosticCheckpoint(encoder, commandBuffer, "RT incremental AS begin");
-                if (this.sectionMaterialCache.flushUploads(this.device, commandBuffer, stack)) {
-                    barrier(commandBuffer, stack,
-                        VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
-                        KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
-                            | VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        VK10.VK_ACCESS_SHADER_READ_BIT);
-                }
-                barrier(commandBuffer, stack,
-                    VK10.VK_PIPELINE_STAGE_HOST_BIT, VK10.VK_ACCESS_HOST_WRITE_BIT,
-                    KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                    KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK10.VK_ACCESS_SHADER_READ_BIT);
-                for (DynamicCachedBlas cached : this.dynamicInstances.blases()) {
-                    if (!needsIncrementalDynamicBuild(this.topLevelBuilt, cached.built, cached.pendingUpdate)
-                            || newlyBuilt.size() >= BLAS_BUILDS_PER_FRAME) {
-                        continue;
+                    diagnosticCheckpoint(encoder, commandBuffer, "RT incremental AS begin");
+                    boolean flushedSlabs = this.sectionMaterialCache.flushUploads(this.device, commandBuffer, stack);
+                    flushedSlabs |= this.sectionLightCache.flushUploads(this.device, commandBuffer);
+                    if (flushedSlabs) {
+                        barrier(commandBuffer, stack,
+                            VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
+                            KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
+                                | VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK10.VK_ACCESS_SHADER_READ_BIT);
                     }
-                    // Rebuild in place instead of using VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR.
-                    // Animated submit paths may preserve the primitive count while changing quad
-                    // order or other geometry details that Vulkan requires to remain identical for
-                    // UPDATE. RADV reports such violations asynchronously as DEVICE_LOST at present.
-                    recordBlas(commandBuffer, stack, cached.bottomLevel, false);
-                    newlyBuilt.add(cached);
-                }
-                diagnosticCheckpoint(encoder, commandBuffer, "RT incremental dynamic BLAS recorded");
-                for (CachedBlas cached : sectionBlas) {
-                    if (cached.built || newlyBuilt.size() >= BLAS_BUILDS_PER_FRAME) {
-                        continue;
-                    }
-                    recordBlas(commandBuffer, stack, cached.bottomLevel, false);
-                    newlyBuilt.add(cached);
-                }
-                diagnosticCheckpoint(encoder, commandBuffer, "RT incremental section BLAS recorded");
-                boolean allBlasBuilt = true;
-                for (DynamicCachedBlas cached : this.dynamicInstances.blases()) {
-                    if (!cached.built && !newlyBuilt.contains(cached)) {
-                        allBlasBuilt = false;
-                        break;
-                    }
-                }
-                for (CachedBlas cached : sectionBlas) {
-                    if (!cached.built && !newlyBuilt.contains(cached)) {
-                        allBlasBuilt = false;
-                        break;
-                    }
-                }
-                if (!newlyBuilt.isEmpty()) {
-                    barrier(commandBuffer, stack,
-                        KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                        KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-                        KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                        KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
-                }
-                if (allBlasBuilt) {
                     barrier(commandBuffer, stack,
                         VK10.VK_PIPELINE_STAGE_HOST_BIT, VK10.VK_ACCESS_HOST_WRITE_BIT,
                         KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                        VK10.VK_ACCESS_SHADER_READ_BIT);
-                    try (MemoryStack tlasStack = MemoryStack.stackPush()) {
-                        VkAccelerationStructureBuildGeometryInfoKHR.Buffer tlasInfo = topLevelBuildInfo(
-                        tlasStack, topLevelUpdatePending);
-                        VkAccelerationStructureBuildRangeInfoKHR tlasRange = VkAccelerationStructureBuildRangeInfoKHR
-                            .calloc(tlasStack).primitiveCount(topLevel.primitiveCount);
-                        PointerBuffer tlasRanges = tlasStack.mallocPointer(1).put(tlasRange.address());
-                        tlasRanges.flip();
-                        KHRAccelerationStructure.vkCmdBuildAccelerationStructuresKHR(commandBuffer, tlasInfo, tlasRanges);
-                    }
-                    barrier(commandBuffer, stack,
-                        KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                        KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-                        KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                        KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
-                        | VK12.VK_ACCESS_SHADER_READ_BIT);
-                }
-                diagnosticCheckpoint(encoder, commandBuffer, "RT incremental AS builds recorded");
-                int endResult = VK10.vkEndCommandBuffer(commandBuffer);
-                commandBufferEnded = true;
-                VulkanUtils.crashIfFailure(device, endResult,
-                    "Failed to end incremental acceleration-structure command buffer");
-                encoder.execute(commandBuffer);
-                timing.add(RayTracingFrameTiming.Segment.COMMAND_RECORD, commandRecordStart);
-                if (RayTracingClientConfig.INSTANCE.gpuCrashDiagnostics.get()
-                        && (this.dispatchTimingFrame <= 8 || allBlasBuilt)) {
-                    LOGGER.info("RTest GPU diagnostic: incremental AS batch dispatch={} builds={} tlasBuild={}",
-                        this.dispatchTimingFrame, newlyBuilt.size(), allBlasBuilt);
-                }
-                try (GpuFence fence = encoder.createFence()) {
-                    encoder.submit();
-                    long fenceWaitStart = System.nanoTime();
-                    try {
-                        if (!fence.awaitCompletion(5_000_000_000L)) {
-                            throw new IllegalStateException("Timed out waiting for incremental acceleration-structure build");
+                        KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK10.VK_ACCESS_SHADER_READ_BIT);
+                    for (DynamicCachedBlas cached : this.dynamicInstances.blases()) {
+                        if (!needsIncrementalDynamicBuild(this.topLevelBuilt, cached.built, cached.pendingUpdate)
+                                || builtDynamic.size() >= BLAS_BUILDS_PER_FRAME) {
+                            continue;
                         }
-                    } finally {
-                        timing.add(RayTracingFrameTiming.Segment.FENCE_WAIT_CPU, fenceWaitStart);
+                        // Rebuild in place instead of using VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR.
+                        // Animated submit paths may preserve the primitive count while changing quad
+                        // order or other geometry details that Vulkan requires to remain identical for
+                        // UPDATE. RADV reports such violations asynchronously as DEVICE_LOST at present.
+                        recordBlas(commandBuffer, stack, cached.bottomLevel, false);
+                        builtDynamic.add(cached);
                     }
-                }
-                for (Object cached : newlyBuilt) {
-                    if (cached instanceof CachedBlas section) {
-                        section.built = true;
-                    } else if (cached instanceof DynamicCachedBlas dynamic) {
+                    diagnosticCheckpoint(encoder, commandBuffer, "RT incremental dynamic BLAS recorded");
+                    int remainingBudget = BLAS_BUILDS_PER_FRAME - builtDynamic.size();
+                    for (int i = 0; i < sectionBlas.size() && builtStatic.size() < remainingBudget; i++) {
+                        CachedBlas cached = sectionBlas.get(i);
+                        if (cached.built) {
+                            continue;
+                        }
+                        builtStatic.add(cached);
+                        builtStaticIndices.add(i);
+                    }
+                    boolean compactionEnabled = Boolean.getBoolean("rtest.blasCompaction");
+                    if (!builtStatic.isEmpty()) {
+                        if (compactionEnabled) {
+                            VkQueryPoolCreateInfo poolInfo = VkQueryPoolCreateInfo.calloc(stack)
+                                .sType$Default()
+                                .queryType(KHRAccelerationStructure.VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
+                                .queryCount(builtStatic.size());
+                            LongBuffer poolHandle = stack.callocLong(1);
+                            int poolRes = VK10.vkCreateQueryPool(device.vkDevice(), poolInfo, null, poolHandle);
+                            if (poolRes == VK10.VK_SUCCESS) {
+                                queryPool = poolHandle.get(0);
+                                VK10.vkCmdResetQueryPool(commandBuffer, queryPool, 0, builtStatic.size());
+                            } else {
+                                LOGGER.warn("RTest BLAS compaction query pool creation failed ({}); skipping compaction", poolRes);
+                            }
+                        }
+                        if (!Boolean.getBoolean("rtest.disableBatchStaticBlas")) {
+                            recordStaticBlasBatches(commandBuffer, builtStatic);
+                        } else {
+                            for (CachedBlas cached : builtStatic) {
+                                recordBlas(commandBuffer, stack, cached.bottomLevel, false);
+                            }
+                        }
+                        if (queryPool != VK10.VK_NULL_HANDLE) {
+                            LongBuffer handles = stack.mallocLong(builtStatic.size());
+                            for (int i = 0; i < builtStatic.size(); i++) {
+                                handles.put(i, builtStatic.get(i).bottomLevel.handle);
+                            }
+                            KHRAccelerationStructure.vkCmdWriteAccelerationStructuresPropertiesKHR(
+                                commandBuffer,
+                                handles,
+                                KHRAccelerationStructure.VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                                queryPool,
+                                0
+                            );
+                        }
+                    }
+                    diagnosticCheckpoint(encoder, commandBuffer, "RT incremental section BLAS recorded");
+                    for (DynamicCachedBlas cached : this.dynamicInstances.blases()) {
+                        if (!cached.built && !builtDynamic.contains(cached)) {
+                            allBlasBuilt = false;
+                            break;
+                        }
+                    }
+                    if (allBlasBuilt) {
+                        for (CachedBlas cached : sectionBlas) {
+                            if (!cached.built && !builtStatic.contains(cached)) {
+                                allBlasBuilt = false;
+                                break;
+                            }
+                        }
+                    }
+                    boolean deferTlasToCompaction = queryPool != VK10.VK_NULL_HANDLE;
+                    if (!builtDynamic.isEmpty() || !builtStatic.isEmpty()) {
+                        barrier(commandBuffer, stack,
+                            KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                            KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            KHRAccelerationStructure.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+                    }
+                    if (allBlasBuilt && !deferTlasToCompaction) {
+                        recordIncrementalTopLevelBuild(commandBuffer, stack);
+                    }
+                    diagnosticCheckpoint(encoder, commandBuffer, "RT incremental AS builds recorded");
+                    int endResult = VK10.vkEndCommandBuffer(commandBuffer);
+                    commandBufferEnded = true;
+                    VulkanUtils.crashIfFailure(device, endResult,
+                        "Failed to end incremental acceleration-structure command buffer");
+                    encoder.execute(commandBuffer);
+                    timing.add(RayTracingFrameTiming.Segment.COMMAND_RECORD, commandRecordStart);
+                    if (RayTracingClientConfig.INSTANCE.gpuCrashDiagnostics.get()
+                            && (this.dispatchTimingFrame <= 8 || allBlasBuilt)) {
+                        LOGGER.info("RTest GPU diagnostic: incremental AS batch dispatch={} builds={} tlasBuild={}",
+                            this.dispatchTimingFrame, builtDynamic.size() + builtStatic.size(), allBlasBuilt);
+                    }
+                    try (GpuFence fence = encoder.createFence()) {
+                        encoder.submit();
+                        long fenceWaitStart = System.nanoTime();
+                        try {
+                            if (!fence.awaitCompletion(5_000_000_000L)) {
+                                throw new IllegalStateException("Timed out waiting for incremental acceleration-structure build");
+                            }
+                        } finally {
+                            timing.add(RayTracingFrameTiming.Segment.FENCE_WAIT_CPU, fenceWaitStart);
+                        }
+                    }
+                    for (DynamicCachedBlas dynamic : builtDynamic) {
                         dynamic.built = true;
                         dynamic.pendingUpdate = false;
                     }
-                }
+                    for (CachedBlas section : builtStatic) {
+                        section.built = true;
+                        section.releaseVertexBuffer();
+                    }
+                    if (deferTlasToCompaction) {
+                        queryPoolOwnedByCompaction = true;
+                        compactStaticBlasesAndFinishTlas(builtStatic, builtStaticIndices, queryPool, allBlasBuilt, timing);
+                    }
                     if (allBlasBuilt) {
                         this.topLevelBuilt = true;
                         this.topLevelUpdatePending = false;
@@ -4280,6 +4951,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
                         // fence above has retired, so replaced/removed BLAS resources are now safe.
                         this.blasCache.retireCompleted();
                         this.sectionMaterialCache.retireCompleted();
+                        this.sectionLightCache.retireCompleted();
                         this.dynamicInstances.retireCompleted();
                     }
                 }
@@ -4288,6 +4960,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
                     // VulkanCommandEncoder cannot end a command buffer allocated directly by
                     // allocateAndBeginTransientCommandBuffer during its destroy() path.
                     VK10.vkEndCommandBuffer(commandBuffer);
+                }
+                if (queryPool != VK10.VK_NULL_HANDLE && !queryPoolOwnedByCompaction) {
+                    VK10.vkDestroyQueryPool(device.vkDevice(), queryPool, null);
                 }
                 throw throwable;
             }
@@ -4576,7 +5251,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
             writeGpuTimestamp(commandBuffer, 10, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             this.fsr.prepareForRayTracing(commandBuffer);
             writeGpuTimestamp(commandBuffer, 11, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-            if (this.sectionMaterialCache.flushUploads(this.device, commandBuffer, stack)) {
+            boolean flushedRenderSlabs = this.sectionMaterialCache.flushUploads(this.device, commandBuffer, stack);
+            flushedRenderSlabs |= this.sectionLightCache.flushUploads(this.device, commandBuffer);
+            if (flushedRenderSlabs) {
                 barrier(commandBuffer, stack,
                     VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
                     KHRRayTracingPipeline.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
@@ -4780,7 +5457,9 @@ import com.rtest.client.fsr.RtestFsrSettings;
                 if (section.terrainNodeKey().level() > 0) coarseSections++;
             }
             for (CachedBlas cached : this.sectionBlas) {
-                vertexBytes += cached.vertexBuffer.size;
+                if (cached.vertexBuffer != null) {
+                    vertexBytes += cached.vertexBuffer.size;
+                }
                 blasStorageBytes += cached.bottomLevel.storage.size;
             }
             long tlasStorageBytes = this.topLevel == null ? 0L : this.topLevel.storage.size;
@@ -4969,6 +5648,7 @@ import com.rtest.client.fsr.RtestFsrSettings;
             failure = closeAndCapture(restirParamsBuffer, failure);
             failure = closeAndCapture(cameraBuffer, failure);
             failure = closeAndCapture(sectionMaterialCache, failure);
+            failure = closeAndCapture(sectionLightCache, failure);
             failure = closeAndCapture(sectionMaterialAddressesBuffer, failure);
             for (NativeBuffer retiredPalette : this.retiredPaletteBuffers) {
                 failure = closeAndCapture(retiredPalette, failure);

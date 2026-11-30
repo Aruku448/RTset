@@ -249,10 +249,12 @@ public final class RayTracingAtmosphereShaderTest {
 
     private static void verifySkyboxBlendContract() {
         String source = RayTracingShaderRaygen.RAYGEN_SHADER;
-        int physicalSky = source.indexOf("skyRadiance = throughput * physicalAtmosphereSky(");
+        int physicalSky = source.indexOf("vec3 rawSky = physicalAtmosphereSky(rayDirection, camera.sun.xyz)");
         int blend = source.indexOf("skyRadiance = mix(skyRadiance, textureRadiance,");
         int solar = source.indexOf("bool sunIsValid", blend);
         if (physicalSky < 0 || blend < physicalSky || solar < blend
+            || !source.contains("vec3 tintedSky = applyWeatherSkyTint(rawSky, rain, thunder, daylight);")
+            || !source.contains("skyRadiance = throughput * tintedSky;")
             || !source.contains("clamp(atmosphereCamera.parameters.y, 0.0, 1.0)")
             || !source.contains("camera.pbrParallaxSettings.z > 0.5 && atmosphereCamera.parameters.y > 0.0")
             || !source.contains("vec3 textureRadiance = throughput * skySrgbToWorking(")) {

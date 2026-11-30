@@ -457,6 +457,12 @@ final class RayTracingShaderRaygen {
                 bool cameraInWater = (uint(camera.pbrParallaxSettings.w + 0.5) & 4u) != 0u;
                 vec3 mediumAbsorption = cameraInWater ? vec3(0.09, 0.045, 0.015) : vec3(0.0);
                 bool insideMedium = cameraInWater;
+                vec4 mediumStack[4] = vec4[4](
+                    vec4(mediumAbsorption, cameraInWater ? 1.333 : 1.0),
+                    vec4(0.0, 0.0, 0.0, 1.0),
+                    vec4(0.0, 0.0, 0.0, 1.0),
+                    vec4(0.0, 0.0, 0.0, 1.0));
+                int mediumDepth = cameraInWater ? 1 : 0;
                 vec3 radiance = vec3(0.0);
                 vec3 specularRadiance = vec3(0.0);
                 vec3 directDiffuseRadiance = vec3(0.0);
@@ -542,6 +548,8 @@ final class RayTracingShaderRaygen {
                     prefixDynamicSpecular = restirPrefixState.prefixDynamicSpecular;
                     mediumAbsorption = restirPrefixState.mediumAbsorption;
                     insideMedium = restirPrefixState.insideMedium;
+                    mediumStack = restirPrefixState.mediumStack;
+                    mediumDepth = restirPrefixState.mediumDepth;
                     radiance = restirPrefixState.radiance;
                     specularRadiance = restirPrefixState.specularRadiance;
                     directDiffuseRadiance = restirPrefixState.directDiffuseRadiance;
@@ -601,6 +609,8 @@ final class RayTracingShaderRaygen {
                         restirPrefixState.prefixDynamicSpecular = prefixDynamicSpecular;
                         restirPrefixState.mediumAbsorption = mediumAbsorption;
                         restirPrefixState.insideMedium = insideMedium;
+                        restirPrefixState.mediumStack = mediumStack;
+                        restirPrefixState.mediumDepth = mediumDepth;
                         restirPrefixState.radiance = radiance;
                         restirPrefixState.specularRadiance = specularRadiance;
                         restirPrefixState.directDiffuseRadiance = directDiffuseRadiance;
@@ -894,25 +904,31 @@ final class RayTracingShaderRaygen {
                         : vec3(1.0);
                     vec3 viewDirection = normalize(-rayDirection);
                     float diffuseMaterialWeight = transmission ? 0.0 : (1.0 - metallic);
-                    // Resolve the continuation mixture once before lunar NEE. This is the same
-                    // interface/Fresnel calculation and Sobol domain previously used below;
-                    // moving it does not change BSDF, RR or emitter-selection sequences.
-                    bool interfaceEntering = enteringMedium;
+                    // Resolve the continuation mixture once before lunar NEE. Nested dielectrics
+                    // track up to 4 active media on mediumStack so entering glass underwater computes
+                    // the water-to-glass relative IOR and exiting pops back to water instead of air.
+                    float materialIor = max(pathOpticalLighting.x, 1.001);
+                    bool frontFaceHit = pathMaterial.w < 1.5;
+                    bool sameMediumAsTop = insideMedium && abs(materialIor - mediumIor) < 0.005
+                        && length(max(pathOpticalLighting.yzw, vec3(0.0)) - mediumAbsorption) < 0.01;
+                    bool interfaceEntering = !insideMedium || (frontFaceHit && !sameMediumAsTop);
                     vec3 interfaceNormal = normal;
                     float cosTheta = max(dot(-rayDirection, interfaceNormal), 0.0);
-                    float materialIor = max(pathOpticalLighting.x, 1.001);
                     float dispersionScale = clamp(pathNormal.w, 0.0, 1.0);
                     bool spectralInterface = transmission && dispersionScale > 0.0;
-                    float ior = interfaceEntering ? materialIor : mediumIor;
+                    float outerIor = max(mediumIor, 1.0);
+                    float nextOuterIor = mediumDepth > 1 ? max(mediumStack[mediumDepth - 2].w, 1.0) : 1.0;
+                    float targetIor = interfaceEntering ? materialIor : mediumIor;
                     if (spectralInterface) {
                         if (spectralChannel < 0) {
                             spectralChannel = min(int(primeSobolSample1D(
                                 sampleBase, PRIME_SAMPLE_EFFECT_SCATTER_BSDF, 7u) * 3.0), 2);
                         }
-                        ior = primeRcDispersionIor(
+                        targetIor = primeRcDispersionIor(
                             materialIor, SPECTRAL_ABBE_NUMBER, dispersionScale,
                             SPECTRAL_WAVELENGTHS_NM[spectralChannel]);
                     }
+                    float ior = interfaceEntering ? (targetIor / outerIor) : (targetIor / nextOuterIor);
                     float iorRatio = (ior - 1.0) / (ior + 1.0);
                     float dielectricF0 = iorRatio * iorRatio;
                     float fresnel = dielectricF0 + (1.0 - dielectricF0) * power5(1.0 - cosTheta);
@@ -958,6 +974,7 @@ final class RayTracingShaderRaygen {
                     vec3 nonAreaDynamicDiffuse = reusePrimaryNee ? restirPrimaryNee.dynamicDiffuse : vec3(0.0);
                     vec3 nonAreaDynamicSpecular = reusePrimaryNee ? restirPrimaryNee.dynamicSpecular : vec3(0.0);
                     float vegetationKind = transmission ? 0.0 : max(-pathMaterial.w, 0.0);
+                    float pbrSss = transmission ? 0.0 : clamp(pathOpticalLighting.y, 0.0, 1.0);
                     vec3 sunDiffuseContribution = reusePrimaryNee ? restirPrimaryNee.diffuse : vec3(0.0);
                     vec3 sunSpecularContribution = reusePrimaryNee ? restirPrimaryNee.specular : vec3(0.0);
                     bool sunDynamicOccluder = reusePrimaryNee && restirPrimaryNee.dynamicOccluder;
@@ -979,8 +996,9 @@ final class RayTracingShaderRaygen {
                         float foliageResponse = vegetationKind > 0.0
                             ? vegetationSunResponse(normal, viewDirection, sampledSunDirection,
                                 roughness, vegetationKind) : 0.0;
+                        bool hasSssBackface = pbrSss > 0.001 && dot(normal, sampledSunDirection) < 0.0;
                         // Both ordinary and foliage transported responses vanish here.
-                        if (directCosine == 0.0 && foliageResponse == 0.0) continue;
+                        if (directCosine == 0.0 && foliageResponse == 0.0 && !hasSssBackface) continue;
                         vec3 sunResponse = physicalAtmosphereEnabled()
                             ? physicalAtmosphereSunTransmittance(sampledSunDirection)
                             : sunTemperatureColor * daylight;
@@ -989,13 +1007,13 @@ final class RayTracingShaderRaygen {
                         shadowDynamicOccluder = 0u;
                         bool needsSunShadow = camera.settings.y != 0.0
                             && (physicalAtmosphereEnabled() || daylight > 0.001)
-                            && (directCosine > 0.0 || foliageResponse > 0.0)
+                            && (directCosine > 0.0 || foliageResponse > 0.0 || hasSssBackface)
                             && dot(sampledSunDirection, sampledSunDirection) > 0.5;
+                        float sunShadowBias = (vegetationKind > 0.0 || pbrSss > 0.001)
+                            && dot(normal, sampledSunDirection) < 0.0 ? -0.002 : 0.002;
                         if (needsSunShadow) {
                             traceRayEXT(topLevelAS, gl_RayFlagsTerminateOnFirstHitEXT, SECONDARY_RAY_MASK,
-                                1, 1, 1, pathPosition.xyz + normal *
-                                    (vegetationKind > 0.0 && dot(normal, sampledSunDirection) < 0.0
-                                        ? -0.002 : 0.002), 0.001,
+                                1, 1, 1, pathPosition.xyz + normal * sunShadowBias, 0.001,
                                 sampledSunDirection, camera.sun.w, 1);
                         }
                         // Average transported RGB radiance, not a scalar or a blurred shadow mask.
@@ -1009,8 +1027,7 @@ final class RayTracingShaderRaygen {
                         shadowFactor *= surfaceCloudShadow;
                         bool sampleSunDynamic = shadowDynamicOccluder != 0u;
                         sunDynamicOccluder = sunDynamicOccluder || sampleSunDynamic;
-                        vec3 sunStaticVisibility = staticShadowVisibility(pathPosition.xyz + normal *
-                            (vegetationKind > 0.0 && dot(normal, sampledSunDirection) < 0.0 ? -0.002 : 0.002),
+                        vec3 sunStaticVisibility = staticShadowVisibility(pathPosition.xyz + normal * sunShadowBias,
                             sampledSunDirection, camera.sun.w, sampleSunDynamic, shadowFactor) * surfaceCloudShadow;
                         // Preserve the signed static baseline, including colored transmission.
                         if (!emitterTransportRequired(shadowFactor, sunStaticVisibility)) continue;
@@ -1035,6 +1052,15 @@ final class RayTracingShaderRaygen {
                             sunDiffuseContribution += (foliageDiffuse
                                 - sunBsdf.diffuse * directCosine) * foliageLight;
                         }
+                        vec3 sunSssResponse = pbrSss > 0.001 && diffuseMaterialWeight > 0.0
+                            ? diffuseMaterialWeight * evaluateSubsurfaceResponse(
+                                normal, viewDirection, sampledSunDirection, baseColor, pbrSss, reflectivity)
+                            : vec3(0.0);
+                        if (pbrSss > 0.001 && diffuseMaterialWeight > 0.0) {
+                            vec3 sssLight = sunResponse * camera.settings.x
+                                * weatherVisibility * shadowFactor / float(sunSampleCount);
+                            sunDiffuseContribution += sunSssResponse * sssLight;
+                        }
                         sunSpecularContribution += max(sunBsdf.f - sunBsdf.diffuse, vec3(0.0)) * directLight;
                         if (sampleSunDynamic) {
                             vec3 deltaLight = throughput * sunResponse * camera.settings.x * weatherVisibility
@@ -1042,6 +1068,7 @@ final class RayTracingShaderRaygen {
                             vec3 diffuseResponse = sunBsdf.diffuse * directCosine * sunMisWeight;
                             if (vegetationKind > 0.0) diffuseResponse += diffuseMaterialWeight * baseColor
                                 * (1.0 - reflectivity) * foliageResponse - sunBsdf.diffuse * directCosine;
+                            if (pbrSss > 0.001 && diffuseMaterialWeight > 0.0) diffuseResponse += sunSssResponse;
                             vec3 diffuseDelta = diffuseResponse * deltaLight;
                             vec3 specularDelta = max(sunBsdf.f - sunBsdf.diffuse, vec3(0.0))
                                 * directCosine * sunMisWeight * deltaLight;
@@ -1123,25 +1150,32 @@ final class RayTracingShaderRaygen {
                             float flashCosine = max(dot(normal, flashDir), 0.0);
                             float flashBackCosine = vegetationKind > 0.0 ? max(-dot(normal, flashDir), 0.0) : 0.0;
                             if (spotWeight > 1.0e-5 && (flashCosine > 0.0 || flashBackCosine > 0.0)) {
-                                // Disk-jittered flashlight lens (4.5 cm radius) for natural soft shadow penumbrae.
-                                vec2 lensRand = primeSobolSample2D(
-                                    sampleBase, PRIME_SAMPLE_EFFECT_DIRECT_AREA_LIGHT, uint(bounce) + 5u);
-                                float lensR = 0.045 * sqrt(lensRand.x);
-                                float lensPhi = 6.2831853 * lensRand.y;
-                                vec3 lensUp = abs(flashDir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-                                vec3 lensT = normalize(cross(lensUp, flashDir));
-                                vec3 lensB = cross(flashDir, lensT);
-                                vec3 lensPos = camera.flashlightOrigin.xyz
-                                    + (lensT * cos(lensPhi) + lensB * sin(lensPhi)) * lensR;
+                                // Use a deterministic center shadow ray on primary hits so the
+                                // moving handheld beam never flickers or fights NRD's static history;
+                                // retain disk jitter on secondary GI bounces for soft bounce penumbrae.
+                                vec3 lensPos = camera.flashlightOrigin.xyz;
+                                if (bounce > 0) {
+                                    vec2 lensRand = primeSobolSample2D(
+                                        sampleBase, PRIME_SAMPLE_EFFECT_DIRECT_AREA_LIGHT, uint(bounce) + 5u);
+                                    float lensR = 0.045 * sqrt(lensRand.x);
+                                    float lensPhi = 6.2831853 * lensRand.y;
+                                    vec3 lensUp = abs(flashDir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                                    vec3 lensT = normalize(cross(lensUp, flashDir));
+                                    vec3 lensB = cross(flashDir, lensT);
+                                    lensPos += (lensT * cos(lensPhi) + lensB * sin(lensPhi)) * lensR;
+                                }
                                 vec3 shadowVec = lensPos - pathPosition.xyz;
                                 float shadowDist = length(shadowVec);
                                 vec3 shadowDir = shadowVec / max(shadowDist, 1.0e-5);
                                 shadowTransmittance = vec3(1.0);
                                 shadowDynamicOccluder = 0u;
                                 vec3 shadowOrigin = pathPosition.xyz + (flashCosine > 0.0 ? normal : -normal) * 0.0025;
-                                if (camera.settings.y != 0.0 && shadowDist > 0.05) {
+                                // Stop safely before the emitter/player hand offset to avoid self-occlusion.
+                                float flashEndMargin = min(shadowDist * 0.25, 0.18);
+                                if (camera.settings.y != 0.0 && shadowDist > flashEndMargin + 0.02) {
                                     traceRayEXT(topLevelAS, gl_RayFlagsTerminateOnFirstHitEXT, SECONDARY_RAY_MASK,
-                                        1, 1, 1, shadowOrigin, 0.001, shadowDir, max(shadowDist - 0.03, 0.001), 1);
+                                        1, 1, 1, shadowOrigin, 0.001, shadowDir,
+                                        max(shadowDist - flashEndMargin, 0.001), 1);
                                 }
                                 vec3 flashVis = mix(vec3(1.0), shadowTransmittance, camera.settings.y);
                                 if (dot(flashVis, vec3(1.0)) > 1.0e-5) {
@@ -1157,6 +1191,13 @@ final class RayTracingShaderRaygen {
                                     if (flashBackCosine > 0.0) {
                                         flashlightDiffuseContribution += diffuseMaterialWeight * baseColor
                                             * (1.0 - reflectivity) * (0.28 * flashBackCosine / 3.14159265) * flashIrradiance;
+                                    }
+                                    if (bounce == 0) {
+                                        // Route moving handheld direct illumination through the
+                                        // current-frame residual channel so it never lags or fights
+                                        // NRD's multi-frame static history during camera motion.
+                                        nonAreaDynamicDiffuse += throughput * flashlightDiffuseContribution;
+                                        nonAreaDynamicSpecular += throughput * flashlightSpecularContribution;
                                     }
                                     flashlightHit = true;
                                 }
@@ -1188,6 +1229,29 @@ final class RayTracingShaderRaygen {
                         }
                         areaDirectDiffuseContribution = areaDirect.diffuse;
                         areaDirectSpecularContribution = areaDirect.specular;
+                        if (pbrSss > 0.001 && diffuseMaterialWeight > 0.0 && areaDirect.light.pdf > 0.0
+                                && areaDirect.light.emitterIndex != LIGHT_NO_EMITTER) {
+                            vec3 areaSssResp = diffuseMaterialWeight * evaluateSubsurfaceResponse(
+                                normal, viewDirection, areaDirect.light.direction, baseColor, pbrSss, reflectivity);
+                            if (any(greaterThan(areaSssResp, vec3(0.0)))) {
+                                vec3 areaSssVis = areaDirect.valid ? areaDirect.visibility : vec3(0.0);
+                                if (!areaDirect.valid && dot(normal, areaDirect.light.direction) < 0.0) {
+                                    vec3 backOrigin = pathPosition.xyz - normal * 0.002;
+                                    EmitterVisibilityRay backRay = prepareEmitterVisibilityRay(
+                                        backOrigin, areaDirect.light.position);
+                                    traceEmitterVisibility(backOrigin, backRay);
+                                    areaSssVis = mix(vec3(1.0), shadowTransmittance, camera.settings.y);
+                                }
+                                if (any(greaterThan(areaSssVis, vec3(0.0)))) {
+                                    vec3 areaSource = evaluateEmitter(
+                                        areaDirect.light.emitterIndex, areaDirect.light.barycentric);
+                                    float areaSssPdfFloor = (restir.controls.x & 1u) != 0u && restirDirectEligible
+                                        ? 1e-20 : 1e-6;
+                                    areaDirectDiffuseContribution += areaSssResp * areaSource * areaSssVis
+                                        / max(areaDirect.light.pdf, areaSssPdfFloor);
+                                }
+                            }
+                        }
                         if (bounce == 0) {
                             dynamicDiffuseDelta += throughput * areaDirect.dynamicDiffuseDelta;
                             dynamicSpecularDelta += throughput * areaDirect.dynamicSpecularDelta;
@@ -1310,11 +1374,11 @@ final class RayTracingShaderRaygen {
                         }
                     }
                     vec3 directDiffuseContribution = sunDiffuseContribution
-                        + moonDiffuseContribution + flashlightDiffuseContribution
-                        + areaDirectDiffuseContribution + skyDirectDiffuseContribution;
+                        + moonDiffuseContribution + areaDirectDiffuseContribution
+                        + flashlightDiffuseContribution + skyDirectDiffuseContribution;
                     vec3 directSpecularContribution = sunSpecularContribution
-                        + moonSpecularContribution + flashlightSpecularContribution
-                        + areaDirectSpecularContribution + skyDirectSpecularContribution;
+                        + moonSpecularContribution + areaDirectSpecularContribution
+                        + flashlightSpecularContribution + skyDirectSpecularContribution;
                     // Suppress a secondary emitter hit only when the preceding continuous BSDF lobe
                     // could also have received that source through light-tree NEE. Perfect mirrors
                     // and dielectric transmission are delta paths: NEE has zero probability of
@@ -1360,30 +1424,66 @@ final class RayTracingShaderRaygen {
                     float choice = scatterSample.z;
                     bool selectedTransmissionPath = false;
                     if (canTransmit && choice < transmissionProbability) {
-                        rayDirection = normalize(refractedDirection);
-                        // Delta transmission already carries (1 - F) in its physical weight, and the
-                        // branch is selected with p = (1 - F). Dividing by that probability again
-                        // multiplied the transmitted energy by 1 / (1 - F), which over-brightened
-                        // glass most at grazing angles where F approaches 1.
-                        throughput *= transmissionColor;
-                        previousBsdfPdf = transmissionProbability;
-                        previousWasDelta = true;
+                        bool transmittedAcrossInterface = true;
+                        if (roughness > 0.005) {
+                            vec3 microfacetNormal;
+                            bool roughTir = false;
+                            rayDirection = sampleGgxTransmission(interfaceNormal, viewDirection, roughness,
+                                eta, scatterSample.xy, microfacetNormal, roughTir);
+                            if (roughTir) {
+                                transmittedAcrossInterface = false;
+                                previousBsdfPdf = transmissionProbability;
+                                previousWasDelta = false;
+                            } else {
+                                float microCosTheta = max(dot(viewDirection, microfacetNormal), 0.0);
+                                float microFresnel = dielectricF0
+                                    + (1.0 - dielectricF0) * power5(1.0 - microCosTheta);
+                                float fresnelCorrection = clamp(
+                                    (1.0 - microFresnel) / max(1.0 - fresnel, 1.0e-4), 0.0, 2.0);
+                                throughput *= transmissionColor * fresnelCorrection;
+                                previousBsdfPdf = transmissionProbability;
+                                previousWasDelta = false;
+                            }
+                        } else {
+                            rayDirection = normalize(refractedDirection);
+                            // Delta transmission already carries (1 - F) in its physical weight, and the
+                            // branch is selected with p = (1 - F). Dividing by that probability again
+                            // multiplied the transmitted energy by 1 / (1 - F), which over-brightened
+                            // glass most at grazing angles where F approaches 1.
+                            throughput *= transmissionColor;
+                            previousBsdfPdf = transmissionProbability;
+                            previousWasDelta = true;
+                        }
                         if (spectralInterface && !spectralMasked) {
                             throughput *= spectralHeroWeight(spectralChannel);
                             spectralMasked = true;
                         }
-                        if (interfaceEntering) {
-                            float relEta = max(mediumIor, 1.0) / max(ior, 1.0);
-                            etaScale *= relEta * relEta;
-                            mediumAbsorption = max(pathOpticalLighting.yzw, vec3(0.0));
-                            mediumIor = ior;
-                            insideMedium = true;
-                        } else {
-                            float relEta = max(mediumIor, 1.0);
-                            etaScale *= relEta * relEta;
-                            mediumAbsorption = vec3(0.0);
-                            mediumIor = 1.0;
-                            insideMedium = false;
+                        if (transmittedAcrossInterface) {
+                            if (interfaceEntering) {
+                                float relEta = outerIor / max(targetIor, 1.0);
+                                etaScale *= relEta * relEta;
+                                vec3 nextAbsorption = max(pathOpticalLighting.yzw, vec3(0.0));
+                                int pushIndex = min(mediumDepth, 3);
+                                mediumStack[pushIndex] = vec4(nextAbsorption, targetIor);
+                                mediumDepth = min(mediumDepth + 1, 4);
+                                mediumAbsorption = nextAbsorption;
+                                mediumIor = targetIor;
+                                insideMedium = true;
+                            } else {
+                                float relEta = max(mediumIor, 1.0) / nextOuterIor;
+                                etaScale *= relEta * relEta;
+                                mediumDepth = max(mediumDepth - 1, 0);
+                                if (mediumDepth > 0) {
+                                    vec4 parentMedium = mediumStack[mediumDepth - 1];
+                                    mediumAbsorption = parentMedium.xyz;
+                                    mediumIor = max(parentMedium.w, 1.0);
+                                    insideMedium = true;
+                                } else {
+                                    mediumAbsorption = vec3(0.0);
+                                    mediumIor = 1.0;
+                                    insideMedium = false;
+                                }
+                            }
                         }
                         selectedTransmissionPath = true;
                     } else if (choice < transmissionProbability + specularProbability) {
@@ -1837,6 +1937,72 @@ final class RayTracingShaderRaygen {
                         outputRadiance += atmosphereInscatter;
                     }
                     atmosphereApplied = true;
+                } else if ((debugView == 0u || debugView == 10u)
+                        && cameraInWater
+                        && camera.settings.z > 1.0e-4) {
+                    // Underwater single-scattering volumetric god rays along the primary segment.
+                    // Beer-Lambert surface attenuation is already applied inside the path tracer;
+                    // this stratified march adds forward-scattered solar in-scatter only.
+                    float waterDistance = min(primaryHit ? primaryHitDistance : max(camera.sun.w, 1.0), 48.0);
+                    bool waterSunValid = dot(camera.sun.xyz, camera.sun.xyz) > 1.0e-8
+                        && camera.sun.y > 0.0 && camera.settings.x > 1.0e-4;
+                    if (waterSunValid && waterDistance > 0.05) {
+                        vec3 waterSunDir = normalize(camera.sun.xyz);
+                        float waterRain = clamp(camera.environmentState.y, 0.0, 1.0);
+                        float waterThunder = clamp(camera.environmentState.z, 0.0, 1.0);
+                        float waterDaylight = 1.0 - clamp(camera.environmentState.w, 0.0, 1.0);
+                        float waterWeather = weatherDirectAttenuation(waterRain, waterThunder);
+                        vec3 waterSunRadiance = (physicalAtmosphereEnabled()
+                            ? physicalAtmosphereSunTransmittance(waterSunDir)
+                            : colorTemperature(camera.environment.y) * waterDaylight)
+                            * camera.settings.x * waterWeather;
+                        const vec3 waterSigmaT = vec3(0.09, 0.045, 0.015);
+                        const vec3 waterSigmaS = vec3(0.0045, 0.011, 0.014);
+                        const float waterHgG = 0.72;
+                        float waterCos = dot(primaryRayDirection, waterSunDir);
+                        float waterDenom = 1.0 + waterHgG * waterHgG - 2.0 * waterHgG * waterCos;
+                        float waterPhase = (1.0 - waterHgG * waterHgG)
+                            / max(4.0 * BSDF_PI * waterDenom * sqrt(waterDenom), 1.0e-5);
+                        int waterQuality = int(clamp(camera.settings.w, 1.0, 3.0) + 0.5);
+                        int waterSteps = waterQuality == 1 ? 4 : (waterQuality == 3 ? 8 : 6);
+                        float waterStepSize = waterDistance / float(waterSteps);
+                        sampleBase.vertexIndex = 0u;
+                        float waterJitter = primeSobolSample1D(
+                            sampleBase, PRIME_SAMPLE_EFFECT_VOLUME_DISTANCE, 0u);
+                        vec3 underwaterInscatter = vec3(0.0);
+                        for (int waterStep = 0; waterStep < 8; waterStep++) {
+                            if (waterStep >= waterSteps) break;
+                            float t = (float(waterStep) + waterJitter) * waterStepSize;
+                            vec3 samplePos = camera.origin.xyz + primaryRayDirection * t;
+                            shadowTransmittance = vec3(1.0);
+                            shadowDynamicOccluder = 0u;
+                            if (camera.settings.y != 0.0) {
+                                traceRayEXT(topLevelAS, gl_RayFlagsTerminateOnFirstHitEXT,
+                                    SECONDARY_RAY_MASK, 1, 1, 1,
+                                    samplePos, 0.001, waterSunDir, camera.sun.w, 1);
+                            }
+                            vec3 waterSunVis = mix(vec3(1.0), shadowTransmittance, camera.settings.y);
+                            vec3 viewAtten = exp(-waterSigmaT * t);
+                            float sunWaterPath = (max(camera.origin.y - samplePos.y, 0.0) + 2.0)
+                                / max(waterSunDir.y, 0.15);
+                            vec3 sunAtten = exp(-waterSigmaT * min(sunWaterPath, 64.0));
+                            underwaterInscatter += viewAtten * sunAtten * waterSunVis
+                                * waterSigmaS * waterPhase * waterSunRadiance * waterStepSize;
+                        }
+                        underwaterInscatter *= clamp(camera.settings.z, 0.0, 2.0);
+                        atmosphereDiagnostic = underwaterInscatter;
+                        outputRadiance += underwaterInscatter;
+#ifdef RTEST_ATMOSPHERE_LUT
+                        if (physicalAtmosphereEnabled()) {
+                            imageStore(physicalAerialL, ivec2(gl_LaunchIDEXT.xy),
+                                vec4(underwaterInscatter, 0.0));
+                        } else {
+                            emissionRadiance += underwaterInscatter;
+                        }
+#else
+                        emissionRadiance += underwaterInscatter;
+#endif
+                    }
                 }
                 // NRD reconstructs surface color from split AOVs after RayGen. Carry the
                 // same atmosphere through those signals so their composite cannot erase surface fog.
